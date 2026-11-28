@@ -33,7 +33,9 @@ import java.util.concurrent.Executors
 /** The 4.0 fields of a telemetry body (SPEC 17.1, 17.8, 17.9) and the app-reported ones among them (qlab-api
  *  sdk4-server's EVENTS4 and REPORTABLE4; TelemetryEvents4Test runs its own validator on the SDK's bodies). */
 internal val FIELDS_40 = setOf("app_ayahs", "app_surah_ayahs", "juz_ayahs", "hour_speech_s", "take_s", "session_s", "learner", "learner_gap",
-    "streak", "repeat_ayahs", "recited_takes", "lease", "judged", "judged_surah_ayahs", "correct_surah_ayahs", "judged_tenure", "trend")
+    "streak", "repeat_ayahs", "recited_takes", "lease", "judged", "judged_surah_ayahs", "correct_surah_ayahs", "judged_tenure", "trend",
+    // 34.6 (SDK 4.0.2), 37 (SDK 4.0.5): qlab-api takes them in any SDK 4 body
+    "hosts", "api", "ready")
 internal val REPORTABLE_40 = listOf("app_ayahs", "app_surah_ayahs", "words", "rule_checks", "rule_flags", "judged", "judged_surah_ayahs",
     "correct_surah_ayahs", "judged_tenure", "trend")
 
@@ -218,7 +220,8 @@ internal class StubQlab : AutoCloseable {
         overrides[s.path]?.invoke(count(s.path), s)?.let { return it }
         if (s.path.startsWith("/r2/")) return r2(s)
         return when ("${s.method} ${s.path}") {
-            "GET /v1/attest/challenge" -> needKey(s) ?: Reply.json(200, mapOf("challenge" to "ch-${count(s.path)}", "expires_in" to 300))
+            // the strict form an SDK 4.0.5 takes, a new one each time
+            "GET /v1/attest/challenge" -> needKey(s) ?: Reply.json(200, mapOf("challenge" to challenge(count(s.path)), "expires_in" to 300))
             "POST /v1/attest" -> attest(s)
             "GET /v1/config" -> config(s)
             "POST /v1/register" -> needToken(s) ?: closed(s, setOf("platform", "bundle_id", "app_name", "app_version", "sdk_version", "model_revision", "new_install"))
@@ -241,6 +244,12 @@ internal class StubQlab : AutoCloseable {
         }
     }
 
+    /** A challenge in the strict form, the [n]-th of this stub, ending 300 s after the stub's clock. */
+    fun challenge(n: Int): String {
+        val tail = "%022d".format(n)
+        return "c1.${clock() / 1000 + 300}.$tail.${"B".repeat(22)}"
+    }
+
     /** Takes over the answer to `POST /v1/issues` (a 503, a 429) when it returns one. */
     @Volatile var issueAnswer: ((Seen) -> Reply?)? = null
 
@@ -251,14 +260,35 @@ internal class StubQlab : AutoCloseable {
         closed(s, setOf("day", "platform", "sdk_version", "app_version", "os_version", "device_class", "backend", "revision", "kind", "code", "error"))?.let { return it }
         val e = s.json?.get("error") as? Map<*, *> ?: return Reply.json(400, mapOf("error" to "invalid_body", "message" to "error: required"))
         val allowed = setOf("stage", "reason", "http_status", "error_name", "error_code", "count", "retries", "first_launch", "first_report", "build",
-            "device_model", "ram_tier", "storage_free", "abi", "web", "host_role", "fallback")
+            "device_model", "ram_tier", "storage_free", "abi", "web", "host_role", "fallback", "chain")
         e.keys.firstOrNull { it !in allowed }?.let { return Reply.json(400, mapOf("error" to "invalid_body", "message" to "error.$it: unknown field")) }
         if (e.containsKey("host_role") && e["host_role"] !in ErrorRules.HOST_ROLES) return Reply.json(400, mapOf("error" to "invalid_body", "message" to "error.host_role"))
         if (e.containsKey("fallback") && e["fallback"] !is Boolean) return Reply.json(400, mapOf("error" to "invalid_body", "message" to "error.fallback"))
+        // SDK 4.0.5 (ATTEST_40 40.7 item 1, qlab-api errorReports.js): `chain`, 1 to 8 closed hops
+        chainProblem(e["chain"], e.containsKey("chain"))?.let { return Reply.json(400, mapOf("error" to "invalid_body", "message" to it)) }
         if (e["stage"] !in ErrorRules.STAGES || (e["reason"] as? String)?.let { ErrorRules.TOKEN.matches(it) } != true) {
             return Reply.json(400, mapOf("error" to "invalid_body", "message" to "error.stage or error.reason"))
         }
         return Reply.json(202, mapOf("ok" to true))
+    }
+
+    /** 40.7 item 1 as the server checks `error.chain`: the field that is wrong, or null. */
+    fun chainProblem(v: Any?, present: Boolean): String? {
+        if (!present) return null
+        val list = v as? List<*> ?: return "error.chain"
+        if (list.size !in 1..8) return "error.chain"
+        for ((i, x) in list.withIndex()) {
+            val h = x as? Map<*, *> ?: return "error.chain[$i]"
+            h.keys.firstOrNull { it !in ai.quranlab.tajweedformer.cloud.OpChain.FIELDS }?.let { return "error.chain[$i].$it" }
+            if (h["stage"] !in ErrorRules.STAGES) return "error.chain[$i].stage"
+            if ((h["reason"] as? String)?.let { ErrorRules.TOKEN.matches(it) } != true) return "error.chain[$i].reason"
+            if (h.containsKey("host_role") && h["host_role"] !in ErrorRules.HOST_ROLES) return "error.chain[$i].host_role"
+            if (h.containsKey("host") && h["host"] !in setOf("first", "standby")) return "error.chain[$i].host"
+            if (h.containsKey("http_status") && (h["http_status"] as? Double)?.let { it == Math.floor(it) && it in 100.0..599.0 } != true) return "error.chain[$i].http_status"
+            if (h.containsKey("error_name") && (h["error_name"] as? String)?.let { ErrorRules.ERROR_NAME.matches(it) } != true) return "error.chain[$i].error_name"
+            if (h.containsKey("error_code") && (h["error_code"] as? String)?.let { ErrorRules.ERROR_CODE.matches(it) } != true) return "error.chain[$i].error_code"
+        }
+        return null
     }
 
     /** The error reports the stub accepted (their bodies), in order. */
@@ -414,6 +444,12 @@ internal class StubQlab : AutoCloseable {
         // a download names its model version, a promotion its accelerator (src/events2.js REVISION, src/accel.js ACCELERATOR)
         val revision = Regex("^[A-Za-z0-9][A-Za-z0-9._+@-]{0,63}$")
         (o["downloads"] as? List<Map<String, Any?>>)?.forEachIndexed { i, d -> if (!revision.matches(d["revision"] as? String ?: "")) return bad("downloads[$i].revision") }
+        // 38.8 (qlab-api 7f02471): resumed_kb, resume_ms, continued, handed, restarted
+        val v405 = ai.quranlab.tajweedformer.ModelManifest.versionAtLeast(o["sdk_version"] as? String ?: "0", "4.0.5")
+        (o["downloads"] as? List<Map<String, Any?>>)?.forEachIndexed { i, d ->
+            if (!v405) ContinuityRules.FIELDS.firstOrNull { d.containsKey(it) }?.let { return bad("downloads[$i].$it: from SDK 4.0.5") }
+            ContinuityRules.problem(d)?.let { return bad("downloads[$i].$it") }
+        }
         (o["promotions"] as? List<Map<String, Any?>>)?.forEachIndexed { i, p ->
             if (!Regex("^(ane|gpu|npu(:[A-Za-z0-9][A-Za-z0-9_.-]{0,23})?)$").matches(p["backend"] as? String ?: "")) return bad("promotions[$i].backend")
             if (!revision.matches(p["revision"] as? String ?: "")) return bad("promotions[$i].revision")
@@ -604,9 +640,10 @@ internal class StubQlab : AutoCloseable {
     fun environment(storage: File, scheduler: CloudScheduler = CloudScheduler.Manual, integrity: IntegrityProvider? = IntegrityProvider { h, n -> play(h, n) },
                     clock: () -> Long = this.clock, device: DeviceProfile = DeviceProfile("Pixel8", "tensor_g3", 15, "15", "8_16"),
                     debugBuild: Boolean = false, log: (String) -> Unit = {},
-                    keys: ContributorKeyStore? = null, box: SecretBox? = null, firstLaunch: Boolean = false): CloudEnvironment {
+                    keys: ContributorKeyStore? = null, box: SecretBox? = null, firstLaunch: Boolean = false,
+                    appVersion: String = "3.1", appBuild: String? = null): CloudEnvironment {
         if (!firstLaunch) File(storage, "cloud/started").let { if (!it.exists()) { it.parentFile.mkdirs(); it.writeText("") } }
-        return CloudEnvironment(storage, AppIdentity(appId, "3.1", "Recite"), device, keys ?: FileContributorKeyStore(File(storage, "keys")),
+        return CloudEnvironment(storage, AppIdentity(appId, appVersion, "Recite", build = appBuild), device, keys ?: FileContributorKeyStore(File(storage, "keys")),
             box ?: PlainSecretBox, integrity, scheduler, transport, clock, { "built_in" }, { "en-US" }, debugBuild, log = log)
     }
 

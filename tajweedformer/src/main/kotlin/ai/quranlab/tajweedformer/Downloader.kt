@@ -169,40 +169,58 @@ private fun readSome(input: InputStream, max: Int): ByteArray {
  * ([RetryPlan]); no other answer ever is.
  */
 internal fun modelRequest(transport: HttpTransport, url: String, path: String, extra: Map<String, String>, headers: HeaderProvider?, ok: Set<Int>,
-                          cancel: Cancellation? = null, tap: ai.quranlab.tajweedformer.cloud.HostTap? = null): HttpResponse {
+                          cancel: Cancellation? = null, tap: ai.quranlab.tajweedformer.cloud.HostTap? = null, hedge: HedgeTo? = null): HttpResponse {
     val auth = headers as? ModelAuth
     var renewed = false
+    var curUrl = url
+    var curTap = tap
+    var hedgeTo = hedge
     while (true) {
         val h = HashMap<String, String>()
-        headers?.headers(url)?.let { h.putAll(it) }
+        headers?.headers(curUrl)?.let { h.putAll(it) }
         h.putAll(extra)
         // 28.11 item 2: a path this host holds (a 429, or a 503 with Retry-After, not ended yet) is not asked there: a
         // 503 is unreachable at once (the next host), a 429 is that answer again, without a request
-        val held = tap?.held()
+        val held = curTap?.held()
         if (held != null && held.status != 429) {
             throw RecognizerException.DownloadFailed(path, "HTTP ${held.status} (held by its Retry-After)", HeldOnHost(held.status))
                 .at(fileStage(path), "http", held.status)
         }
         // 34.6: each request sent is one of its host's, timed from sent to status (a request asked again with a new token is one more)
-        val sentAt = System.nanoTime()
-        val r = if (held != null) tap!!.heldAnswer(held) else try {
-            permitted { transport.get(url, h, cancel) }
+        var sentAt = System.nanoTime()
+        val r = if (held != null) curTap!!.heldAnswer(held) else try {
+            val to = hedgeTo
+            // 34.4 (SDK 4.0.5): no status within HEDGE_S, and the same request goes to the next host too
+            if (to == null) permitted { transport.get(curUrl, h, cancel) } else Hedge.get(transport, curUrl, h, cancel, curTap, to, ok).let { (resp, by, at) ->
+                if (by != null) {
+                    // another host's answer decided: the rest of this request is that host's
+                    curUrl = by.url
+                    curTap = by.tap
+                    sentAt = at
+                    by.won()
+                }
+                hedgeTo = null
+                resp
+            }
         } catch (x: IOException) {
-            if (x !is NetworkNotPermitted) tap?.noAnswer()
+            // 34.9.1: a request without a status, by its class; one the call ended is in none
+            if (x !is NetworkNotPermitted) curTap?.noAnswer(x, cancelled = cancel?.isCancelled == true)
             throw RecognizerException.DownloadFailed(path, "network: ${x.message}", x)
-                .at(fileStage(path), if (ai.quranlab.tajweedformer.cloud.ErrorRules.timedOut(x)) "timeout" else "network")
+                .at(fileStage(path), ai.quranlab.tajweedformer.cloud.ErrorRules.noAnswerReason(x))
         }
         val statusAt = System.nanoTime()
-        if (held == null) tap?.answered(statusAt - sentAt)
+        if (held == null) curTap?.answered(statusAt - sentAt, r.protocol)
         if (r.code in ok) {
             auth?.served()
             // 34.6: the body's bytes and rate, counted for the host when the answer is closed
-            return tap?.metered(r, statusAt) ?: r
+            return curTap?.metered(r, statusAt) ?: r
         }
         val body = try { readSome(r.body, MAX_ERROR_BODY) } catch (_: IOException) { ByteArray(0) } finally { r.close() }
+        // 34.9.1: the request ended with this status (a held path sent nothing, so it counts nothing)
+        if (held == null) curTap?.fail(ai.quranlab.tajweedformer.cloud.FailClass.ofStatus(r.code) ?: "bad_body")
         // 28.11 items 2 and 3: a 429, or a 503 with Retry-After, holds this path on this host until it ends, kept across
         // restarts
-        if (held == null) tap?.hold(r.code, r.headers, body)
+        if (held == null) curTap?.hold(r.code, r.headers, body)
         // a success that is not the answer asked for (a 204, say): a failed attempt ([AnswerRule])
         if (r.code in 200..299) throw AnswerRule.failed(path, "HTTP ${r.code}", r.code)
         // a redirect is never followed, and it is a failed request whatever its body says (SPEC 15.4): no renewal and
@@ -243,6 +261,194 @@ internal fun modelRequest(transport: HttpTransport, url: String, path: String, e
 }
 
 /**
+ * Contract 34.4 (SDK 4.0.5): where a model request's second request goes, the next host of the order: its URL, its
+ * counts, and what the request's owner does when that host's answer decided ([won]: the rest of the file is that
+ * host's) or when every request was unreachable ([bothFailed]: the order goes on after the last host asked). [next]:
+ * the host after it, for 28.12's further starts (null: none).
+ */
+internal class HedgeTo(val url: String, val tap: ai.quranlab.tajweedformer.cloud.HostTap?, val won: () -> Unit = {}, val bothFailed: () -> Unit = {},
+                       val next: () -> HedgeTo? = { null }) {
+    /** The same chain, with [also] run when any of its hosts decided. */
+    fun alsoOnWon(also: () -> Unit): HedgeTo = HedgeTo(url, tap, { also(); won() }, bothFailed, { next()?.alsoOnWon(also) })
+}
+
+/**
+ * Contract 34.4 (SDK 4.0.5): a model request (the manifest, a file, a 16.2 resume; never a range of section 35, never
+ * the `api` role) that has had no status [ms] after it was sent is also sent, unchanged but without `If-Range` (28.4),
+ * to the next host of the order, while the first goes on. Contract 28.12 (SDK 4.0.5): after it, while no request has a
+ * status, the next host of the order is sent the request too each [ai.quranlab.tajweedformer.cloud.SlowConnect.hedgeMs]
+ * since the last start, and at once when a request ends unreachable (at most one per host, none after the budget); no
+ * request is cut for a slow connect before the budget. The first status that arrives decides, read by 28.3 item 3:
+ * taken, a refusal or a slow down end the request (the others are cancelled at once, and what they brought is
+ * discarded); unreachable ends that request only, and the others decide in turn. Every request counts as one of its
+ * host's (34.6), the first's as `hedged`.
+ */
+internal object Hedge {
+    /** `HEDGE_S`: 1.5 s. A test build may set it; a released build may not. */
+    @Volatile @JvmField var ms: Long = 1_500
+
+    private class Leg(val url: String, val headers: Map<String, String>, parent: Cancellation?, val to: HedgeTo?) {
+        val cancel = Cancellation()
+        val link: AutoCloseable? = parent?.whenCancelled { cancel.cancel() }
+        @Volatile var response: HttpResponse? = null
+        @Volatile var error: IOException? = null
+        @Volatile var statusAt = 0L
+        val sentAt = System.nanoTime()
+        @Volatile var ends = false
+        @Volatile var counted = false
+        @Volatile var over = false
+    }
+
+    /**
+     * The request to [url] (the first host) with [h], after [ms] without a status the same to [to], and then to the hosts
+     * after it as 28.12 says. Returns the answer that decided (its body buffered when it is not in [ok]), the host that
+     * gave it when it is not the first ([HedgeTo], whose [HedgeTo.won] the caller runs), and when that request was sent;
+     * throws the first request's failure when every request was unreachable without a status.
+     */
+    fun get(transport: HttpTransport, url: String, h: Map<String, String>, cancel: Cancellation?, tap: ai.quranlab.tajweedformer.cloud.HostTap?,
+            to: HedgeTo, ok: Set<Int>): Triple<HttpResponse, HedgeTo?, Long> {
+        val done = java.util.concurrent.LinkedBlockingQueue<Leg>()
+        val t0 = System.nanoTime()
+        // the request's own budget: 28.12's, or less where its caller holds a shorter one (item 13's no-progress budget)
+        val total = minOf(ai.quranlab.tajweedformer.cloud.SlowConnect.budgetMs,
+            ai.quranlab.tajweedformer.cloud.ConnectBound.current()?.toLong() ?: Long.MAX_VALUE)
+        fun launch(leg: Leg) {
+            // 28.12 item 6: every request of the file connects within what is left of the request's budget (never less
+            // than HEDGE_S after its own start), not a whole budget of its own
+            val left = maxOf(total - (System.nanoTime() - t0) / 1_000_000,
+                ai.quranlab.tajweedformer.cloud.SlowConnect.hedgeMs).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            Thread({
+                try {
+                    val r = ai.quranlab.tajweedformer.cloud.ConnectBound.with(left) { permitted { transport.get(leg.url, leg.headers, leg.cancel) } }
+                    leg.statusAt = System.nanoTime()
+                    leg.response = buffered(r, ok)
+                    leg.ends = ends(leg.response!!, ok)
+                } catch (x: IOException) {
+                    leg.error = x
+                } catch (x: RuntimeException) {
+                    leg.error = IOException(x.message, x)
+                } finally {
+                    try { leg.link?.close() } catch (_: Exception) {}
+                    done.put(leg)
+                }
+            }, "tajweedformer-hedge").apply { isDaemon = true }.start()
+        }
+        val first = Leg(url, h, cancel, null)
+        launch(first)
+        val early = done.poll(ms, java.util.concurrent.TimeUnit.MILLISECONDS)
+        // no second request: the first answered in time, the call was cancelled, or the next host holds the path
+        if (early != null || cancel?.isCancelled == true || to.tap?.held() != null) {
+            val leg = early ?: done.take()
+            leg.error?.let { throw it }
+            return Triple(leg.response!!, null, leg.sentAt)
+        }
+        quiet { tap?.hedged() }
+        val noIfRange = h.filterKeys { !it.equals("If-Range", ignoreCase = true) }
+        val legs = arrayListOf(first)
+        var lastStart = System.nanoTime()
+        var nextTo: HedgeTo? = to
+        fun start() {
+            val t = nextTo ?: return
+            // the host after it, past any that holds this path (28.11 item 2: not asked there)
+            var n = t.next()
+            while (n != null && n.tap?.held() != null) n = n.next()
+            nextTo = n
+            val leg = Leg(t.url, noIfRange, cancel, t)
+            legs += leg
+            lastStart = System.nanoTime()
+            launch(leg)
+        }
+        // 28.12 item 6: every host of the order is started (one past the budget has HEDGE_S of its own, [launch])
+        start()
+        while (true) {
+            val pending = legs.count { !it.over }
+            val canStart = nextTo != null && cancel?.isCancelled != true
+            val waitMs = if (canStart) ai.quranlab.tajweedformer.cloud.SlowConnect.hedgeMs - (System.nanoTime() - lastStart) / 1_000_000 else null
+            val leg = when {
+                pending == 0 -> null
+                waitMs == null -> done.take()
+                waitMs <= 0 -> done.poll()
+                else -> done.poll(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            }
+            if (leg == null) {
+                if (pending == 0 && !canStart) break
+                // 28.12: no status yet (or nothing left in flight), and the next host is asked too
+                start()
+                continue
+            }
+            leg.over = true
+            if (leg.ends) {
+                // this status decides: the others are cancelled, and anything they brought is discarded
+                for (o in legs) if (o !== leg && !o.over) {
+                    o.cancel.cancel()
+                    quiet { (if (o === first) tap else o.to?.tap)?.noAnswer() }
+                }
+                discardLater(legs.count { !it.over && it !== leg }, done)
+                // the requests that ended unreachable before it are their hosts' (the first's is its caller's)
+                for (o in legs) if (o !== first && o !== leg && o.over) noteUnreachable(o, o.to?.tap)
+                if (leg !== first && first.over) noteUnreachable(first, tap)
+                return Triple(leg.response!!, leg.to, leg.sentAt)
+            }
+            // that request is over (unreachable): the others decide in turn, and the next host is asked at once
+            if (leg !== first) noteUnreachable(leg, leg.to?.tap)
+            if (nextTo != null && cancel?.isCancelled != true) start()
+        }
+        // every request unreachable: the first's answer is the request's, and the order goes on after the last host asked
+        quiet { legs.last().to?.bothFailed?.invoke() }
+        first.error?.let { throw it }
+        return Triple(first.response!!, null, first.sentAt)
+    }
+
+    /** A request after the first ended unreachable: one request of its host, with its status when it had one, unreachable. */
+    private fun noteUnreachable(leg: Leg, tap: ai.quranlab.tajweedformer.cloud.HostTap?) {
+        if (leg.counted || tap == null) return
+        leg.counted = true
+        val r = leg.response
+        if (r == null) quiet { tap.noAnswer(leg.error, cancelled = false) } else {
+            quiet { tap.answered(leg.statusAt - leg.sentAt, r.protocol) }
+            quiet { tap.fail(ai.quranlab.tajweedformer.cloud.FailClass.ofStatus(r.code) ?: "bad_body") }
+            try { r.close() } catch (_: Exception) {}
+        }
+        quiet { tap.unreachable() }
+    }
+
+    /** The losers: when each ends, its answer is closed unread. */
+    private fun discardLater(n: Int, done: java.util.concurrent.LinkedBlockingQueue<Leg>) {
+        if (n <= 0) return
+        Thread({
+            try {
+                repeat(n) {
+                    val l = done.take()
+                    try { l.response?.close() } catch (_: Exception) {}
+                }
+            } catch (_: InterruptedException) {
+            }
+        }, "tajweedformer-hedge-end").apply { isDaemon = true }.start()
+    }
+
+    /** Whether an answer ends the request (28.3 item 3): taken (a status in [ok]), a slow down (429), or a refusal (a
+     *  4xx with the host's JSON `error`). Anything else is unreachable. */
+    private fun ends(r: HttpResponse, ok: Set<Int>): Boolean = when {
+        r.code in ok || r.code == 429 -> true
+        r.code in 400..499 -> {
+            val body = (r.body as? java.io.ByteArrayInputStream)?.let { b -> b.mark(0); val x = b.readBytes(); b.reset(); x } ?: ByteArray(0)
+            val o = try { Json.parse(String(body, Charsets.UTF_8)) as? Map<*, *> } catch (_: Exception) { null }
+            o?.get("error") is String
+        }
+        else -> false
+    }
+
+    /** An answer not in [ok] is read whole (it is small: an error), so it can be judged and read again. */
+    private fun buffered(r: HttpResponse, ok: Set<Int>): HttpResponse {
+        if (r.code in ok) return r
+        val body = try { readSome(r.body, MAX_ERROR_BODY) } catch (_: IOException) { ByteArray(0) } finally { r.close() }
+        return HttpResponse(r.code, r.headers, java.io.ByteArrayInputStream(body), r.protocol)
+    }
+
+    private inline fun quiet(f: () -> Unit) = try { f() } catch (_: Exception) {}
+}
+
+/**
  * The cause of a download's failure as an error report names it: a write that failed for space
  * (`quota`) or on the store (`storage`), the request ended by the call (`aborted`), a wait that ran out (`timeout`), or
  * the network. Read and write share their failures' type (an IOException); the system's error tells them apart.
@@ -254,7 +460,7 @@ internal fun RecognizerException.DownloadFailed.tagged(path: String, why: String
         cause != null && rules.noSpace(cause) -> at(fileStage(path), "quota", errorCode = rules.errnoCode(cause))
         cause is StoreWriteFailed || why.startsWith("cannot write") || why.startsWith("cannot keep") ->
             at(fileStage(path), "storage", errorCode = cause?.let { rules.errnoCode(it) })
-        cause is IOException -> at(fileStage(path), if (rules.timedOut(cause)) "timeout" else "network")
+        cause is IOException -> at(fileStage(path), rules.noAnswerReason(cause))
         else -> this
     }
 }
@@ -401,12 +607,30 @@ internal class RetryPlan(val pausesMs: LongArray) {
  * fail starts the next resume (one of the five, with its pause); the others of the same generation join that resume
  * without counting again.
  */
-internal class Resumes(private val plan: RetryPlan) {
+internal class Resumes(private val plan: RetryPlan,
+                       /** The clock (ns) and the wait of a pause; a test's fake one replays `endpoints_40.json` `no_progress`. */
+                       private val clock: () -> Long = System::nanoTime,
+                       private val sleep: (Long) -> Unit = { Thread.sleep(it) }) {
     private var count = 0
     private var until = 0L
 
     /** The resumes so far; a request notes it when it starts. */
     val generation: Int get() = synchronized(this) { count }
+
+    /** Contract 28.12 item 13 (SDK 4.0.5): the file's no-progress clock, from the call's first request of the file,
+     *  started again at every byte of the file written ([progressed]). */
+    @Volatile private var lastProgress = clock()
+
+    /** A byte of the file was written (any request of it). */
+    fun progressed() {
+        lastProgress = clock()
+    }
+
+    private fun sinceProgressMs(): Long = (clock() - lastProgress) / 1_000_000
+
+    /** 28.12 item 13: what a request's connect may take at most now, what is left of the no-progress budget (at least
+     *  1 ms; 28.12's own budget bounds it too). */
+    fun connectLeftMs(): Long = maxOf(1, ai.quranlab.tajweedformer.cloud.SlowConnect.noProgressMs - sinceProgressMs())
 
     /**
      * A request that started in generation [g] failed in a way the rule asks again. Returns false when the file's
@@ -418,16 +642,18 @@ internal class Resumes(private val plan: RetryPlan) {
         synchronized(this) {
             if (count == g) {
                 if (count >= plan.pausesMs.size) return false
-                until = System.nanoTime() + plan.pausesMs[count] * 1_000_000
+                // 28.12 item 13: a resume whose pause would end at or past the no-progress budget is not made
+                if (sinceProgressMs() + plan.pausesMs[count] >= ai.quranlab.tajweedformer.cloud.SlowConnect.noProgressMs) return false
+                until = clock() + plan.pausesMs[count] * 1_000_000
                 count++
             }
             wait = until
         }
         while (true) {
             check()
-            val left = (wait - System.nanoTime()) / 1_000_000
+            val left = (wait - clock()) / 1_000_000
             if (left <= 0) return true
-            Thread.sleep(minOf(50, left))
+            sleep(minOf(50, left))
         }
     }
 }
@@ -449,6 +675,19 @@ internal fun interface NetworkPolicy {
      */
     fun connection(): String
 
+    /**
+     * SDK 4.0.5: the connection's type, `wifi`, `cellular`, `wired` or `other` (no network name):
+     * what the split's memory and P are kept per. `other` where the platform cannot tell.
+     */
+    fun type(): String = "other"
+
+    /**
+     * SDK 4.0.5: calls [onUsable] each time the platform's network turns usable after
+     * it was not (any network that reaches the internet: section 33, nothing waits for Wi-Fi). Returns what stops it.
+     * A platform that cannot tell calls nothing.
+     */
+    fun watch(onUsable: () -> Unit): () -> Unit = {}
+
     companion object {
         /** A platform that cannot tell what its network is (the desktop JVM). */
         @JvmField val UNKNOWN: NetworkPolicy = NetworkPolicy { "unknown" }
@@ -457,31 +696,54 @@ internal fun interface NetworkPolicy {
 
 /** `HttpURLConnection`, never following a redirect (a model request never leaves the host it was made to, SPEC 15.4),
  *  never through a response cache an app may have installed (`HttpResponseCache`: no byte of a model may be kept in a
- *  second place, SPEC 15). A connection that is not made within 5 s, TCP and TLS, fails; [readTimeoutMs] is the stall limit of the
+ *  second place, SPEC 15). A connection that is not made within the budget of contract 28.12, TCP and TLS, fails
+ *  ([ai.quranlab.tajweedformer.cloud.connectWithin]; to 4.0.4, 5 s); a manifest races its hosts' connects
+ *  ([attempt]), and a file has 34.4's second request beside it; [readTimeoutMs] is the stall limit of the
  *  retry rule ([RetryPlan.STALL_MS]): the socket's wait for the next bytes, of the answer's head and of its body, so
  *  no byte for 30 s ends the request (`SocketTimeoutException`) and a slow link that keeps delivering is never cut.
  *  Each request at a time has its own connection. */
 internal class UrlConnectionTransport @JvmOverloads constructor(
-    private val connectTimeoutMs: Int = ai.quranlab.tajweedformer.cloud.UrlConnectionTransport.CONNECT_TIMEOUT_MS,
+    /** The whole connect's bound of a request that is not raced. */
+    private val connectTimeoutMs: Int = ai.quranlab.tajweedformer.cloud.SlowConnect.budgetMs.toInt(),
     private val readTimeoutMs: Int = RetryPlan.STALL_MS,
+    /** 28.12: whether a request's connects may be raced across the `models` hosts ([attempt]); false: one at a time. */
+    val hedged: Boolean = true,
 ) : HttpTransport {
     override fun get(url: String, headers: Map<String, String>): HttpResponse = get(url, headers, null)
 
-    override fun get(url: String, headers: Map<String, String>, cancel: Cancellation?): HttpResponse {
+    /** The whole connect's bound of this thread's request: its caller's own (section 35's ranges), else the budget. */
+    private fun bound(): Int = minOf(ai.quranlab.tajweedformer.cloud.ConnectBound.current() ?: Int.MAX_VALUE, connectTimeoutMs)
+
+    /** 28.12: the connection of a GET of [url] with [headers], opened and not connected, to be raced across the hosts
+     *  ([ai.quranlab.tajweedformer.cloud.Endpoints.request]); null when this transport is not raced. */
+    fun attempt(url: String, headers: Map<String, String>): ai.quranlab.tajweedformer.cloud.Preconnected? =
+        if (!hedged) null else ai.quranlab.tajweedformer.cloud.Preconnected.of(url, "GET", headers, open(url, headers))
+
+    private fun open(url: String, headers: Map<String, String>): HttpURLConnection {
         val c = URL(url).openConnection() as HttpURLConnection
-        c.connectTimeout = connectTimeoutMs
+        // 28.12 item 7: the platform's bound per address; the whole connect has the budget
+        c.connectTimeout = minOf(ai.quranlab.tajweedformer.cloud.SlowConnect.ADDRESS_MS, bound())
         c.readTimeout = readTimeoutMs
         c.instanceFollowRedirects = false
         c.useCaches = false
         for ((k, v) in headers) c.setRequestProperty(k, v)
+        return c
+    }
+
+    override fun get(url: String, headers: Map<String, String>, cancel: Cancellation?): HttpResponse {
+        // 28.12: the connection a race made for this request, or the race's failure for its host
+        val pre = ai.quranlab.tajweedformer.cloud.ConnectHandoff.take(url, "GET", headers)
+        pre?.failure?.let { throw it }
+        val c = pre?.conn ?: open(url, headers)
         // while the answer's head is waited for, a cancel closes the connection: the wait ends at once
         val h = HashMap<String, String>()
         try {
             val code = (cancel?.whenCancelled { try { c.disconnect() } catch (_: Exception) {} }).let { waiting ->
                 try {
                     if (cancel?.isCancelled == true) throw IOException("the request was ended")
-                    // 28.3 item 6: TCP and TLS within the host's time, then the answer's head within the read timeout
-                    c.connectWithin(connectTimeoutMs)
+                    // 28.12: TCP and TLS within the budget (or already, by a race), then the answer's head within the
+                    // read timeout
+                    if (pre == null) c.connectWithin(bound())
                     c.responseCode
                 } finally {
                     waiting?.close()
@@ -569,6 +831,89 @@ internal class PartHash(private val part: File) {
     fun add(buf: ByteArray, n: Int) = synchronized(lock) {
         md.update(buf, 0, n)
         covered += n
+    }
+
+    /** The part's bytes up to here are on the device, the ones the digest lacks for [readBehind] to read. */
+    private var written = 0L
+    @Volatile private var reader: Thread? = null
+    @Volatile private var stopReader = false
+
+    /**
+     * SDK 4.0.5: a resume from byte [start]. The part's first [start] bytes (an earlier call's) are
+     * read into the digest on a thread of their own while the body arrives, never before it: the copy hands each buffer it
+     * wrote to [addAt], which takes it into the digest at once when the digest holds the part exactly up to it, and
+     * otherwise leaves it on the device for the reader, which reads on from where the digest stands. Until 4.0.4 the kept
+     * bytes were read whole after the answer's status and before its first body byte. [endBeside] ends the reader.
+     */
+    fun beside(start: Long) {
+        synchronized(lock) {
+            if (covered > start) {
+                md.reset()
+                covered = 0
+            }
+            written = start
+            if (covered >= start) return
+        }
+        stopReader = false
+        reader = Thread({ readBehind() }, "tajweedformer-hash").apply { isDaemon = true; start() }
+    }
+
+    /** The reader of [beside]: a piece at a time, the lock held only to take each piece into the digest. */
+    private fun readBehind() {
+        try {
+            readerHold?.await(30, java.util.concurrent.TimeUnit.SECONDS)
+            val buf = ByteArray(READ_PIECE)
+            FileChannel.open(part.toPath(), StandardOpenOption.READ).use { ch ->
+                while (!stopReader) {
+                    val (from, to) = synchronized(lock) { covered to written }
+                    if (from >= to) return
+                    val k = ch.read(ByteBuffer.wrap(buf, 0, minOf(buf.size.toLong(), to - from).toInt()), from)
+                    if (k <= 0) return
+                    synchronized(lock) {
+                        if (covered == from && !stopReader) {
+                            md.update(buf, 0, k)
+                            covered += k
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // not read now: [finish] reads what the digest lacks
+        }
+    }
+
+    /** [n] bytes of [buf] from [off], written at byte [at] of the part by a resume's copy ([beside]). */
+    fun addAt(at: Long, buf: ByteArray, off: Int, n: Int) = synchronized(lock) {
+        if (covered == at) {
+            md.update(buf, off, n)
+            covered += n
+        }
+        if (at + n > written) written = at + n
+    }
+
+    /**
+     * The copy of a [beside] resume ended: with [stop] (a cut, a cancel, a failure) the reader stops at its next piece,
+     * else it reads what it has left of the kept bytes; either way it is gone when this returns, and [finish] reads
+     * anything the digest still lacks.
+     */
+    fun endBeside(stop: Boolean) {
+        val t = reader ?: return
+        if (stop) stopReader = true
+        try {
+            t.join()
+        } catch (_: InterruptedException) {
+            stopReader = true
+            Thread.currentThread().interrupt()
+        }
+        reader = null
+    }
+
+    internal companion object {
+        /** The reader of [beside] takes pieces of this size. */
+        const val READ_PIECE = 1 shl 20
+
+        /** Tests: the reader of [beside] waits for this before its first piece. */
+        @Volatile @JvmField var readerHold: java.util.concurrent.CountDownLatch? = null
     }
 
     /** A whole file written beside the part took its place: its digest ([other]) is the part's now. */
@@ -701,14 +1046,19 @@ internal class RangePlan(val threshold: Long, val rangeSize: Long, val parallel:
 }
 
 /** What a download of one file did on the network: bytes, the protocol of each answer, whether it went by ranges. */
-internal class FetchStats {
+internal class FetchStats(
+    /** SDK 4.0.5: the download this file is one of; null: a file fetched alone. */
+    private val tally: DownloadTally? = null,
+) {
     /** Body bytes received in this call (also of answers that were not used). */
     val network = java.util.concurrent.atomic.AtomicLong()
-    /** Bytes of the stored file that were on the device from an earlier call. */
+    /** Bytes of the stored file that were on the device from an earlier call (0 once they were dropped: [restart]). */
     @Volatile var resumedFrom = 0L
     @Volatile var ranged = false
     /** The resumes the call made of the file beyond the first request. */
     @Volatile var retries = 0
+    /** SDK 4.0.5: each time the file started over in this call, why ([Restart]). */
+    val restarted = java.util.concurrent.CopyOnWriteArrayList<String>()
     /** Body bytes per protocol (`http/1.1`, `h2`, `h3`), with every protocol an answer came over. */
     private val byProtocol = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
 
@@ -719,9 +1069,62 @@ internal class FetchStats {
     fun bytes(r: HttpResponse, n: Int) {
         network.addAndGet(n.toLong())
         byProtocol.computeIfAbsent(r.protocol) { java.util.concurrent.atomic.AtomicLong() }.addAndGet(n.toLong())
+        if (n > 0) tally?.firstByte()
+    }
+
+    /** The kept bytes of the file were dropped and it starts from byte 0 ([why]: a [Restart] reason): they were not used. */
+    fun restart(why: String) {
+        restarted.add(why)
+        resumedFrom = 0
     }
 
     fun protocols(): Map<String, Long> = byProtocol.entries.associate { it.key to it.value.get() }.toSortedMap()
+}
+
+/**
+ * SDK 4.0.5: one download (one call's files, [FilesAtOnce]) as the continuity counts see it: the kept
+ * bytes its files used ([FetchStats.resumedFrom], summed when each file's fetch ends, failed or not), the files that
+ * started over and why, and for the start's resume the time to its first byte.
+ */
+internal class DownloadTally(private val carrier: DownloadCarrier) {
+    private val kept = java.util.concurrent.atomic.AtomicLong()
+    private val restarted = LinkedHashMap<String, Int>()
+    private val firstByteAt = java.util.concurrent.atomic.AtomicLong(-1)
+
+    /** A body byte of the download arrived (the time of the first one is kept). */
+    fun firstByte() {
+        if (firstByteAt.get() < 0) firstByteAt.compareAndSet(-1, System.nanoTime())
+    }
+
+    /** Files that started over before the download's requests (38.6: bytes a lease answer dropped), [n] of [why]. */
+    fun restarted(why: String, n: Int) {
+        if (n > 0) synchronized(restarted) { restarted[why] = (restarted[why] ?: 0) + n }
+    }
+
+    /** One file's fetch ended (done, failed, cancelled or ended by another file of the call). */
+    fun file(s: FetchStats) {
+        kept.addAndGet(maxOf(0L, s.resumedFrom))
+        synchronized(restarted) { for (w in s.restarted) restarted[w] = (restarted[w] ?: 0) + 1 }
+    }
+
+    /** The download ended: what it counts, the files' roles from the largest ([role]). */
+    fun end(revision: String, role: String): DownloadEnd {
+        val k = kept.get()
+        val at = firstByteAt.get()
+        val went = carrier.went(k, at >= 0)
+        val continued = if (went) carrier.by else null
+        // 38.8: once per process, the start's resume only, and only when its `continued.start` is counted with it
+        val since = carrier.since
+        val ms = if (continued == DownloadCarrier.START && since != null && at >= 0 && RESUME_TIMED.compareAndSet(false, true)) {
+            maxOf(0L, (at - since) / 1_000_000)
+        } else null
+        return DownloadEnd(revision, role, k, continued, went && carrier.handed, ms, synchronized(restarted) { LinkedHashMap(restarted) })
+    }
+
+    companion object {
+        /** `resume_ms` was counted in this process (38.8: once per process that resumed at its start). */
+        @JvmField val RESUME_TIMED = java.util.concurrent.atomic.AtomicBoolean(false)
+    }
 }
 
 /**
@@ -740,7 +1143,11 @@ internal class FileProgress(private val e: ModelManifest.FileEntry, private val 
         synchronized(this) { if (mark < 0) mark = bytes }
     }
 
+    /** Contract 28.12 item 13: told of every byte written (the file's no-progress clock). */
+    @Volatile var onBytes: (() -> Unit)? = null
+
     fun add(n: Long) {
+        if (n > 0) onBytes?.invoke()
         val now = have.addAndGet(n)
         if (now - mark >= ModelDownloader.PROGRESS_STEP) report(now, false)
     }
@@ -818,6 +1225,20 @@ internal class ModelDownloader @JvmOverloads constructor(
     /** Whether [e]'s kept file is in place with its size and SHA-256 (see [VerifiedStamps]). */
     fun isInPlace(e: ModelManifest.FileEntry): Boolean = stamps.verified(local(e), e.localSize, e.localSha256)
 
+    /**
+     * SDK 4.0.5: [e]'s kept bytes dropped, bytes a lease answer did not confirm: its part with all that is
+     * kept beside it (validator, map, a whole file beside, a split's side files) and its kept file in place (the caller
+     * names files the Core has not installed). The file is fetched from byte 0. Whether anything of it was kept.
+     */
+    fun drop(e: ModelManifest.FileEntry): Boolean {
+        val part = File(root, prefix(e) + e.path + ".part")
+        val kept = local(e)
+        val had = (part.isFile && part.length() > 0) || kept.isFile
+        RangedFetch.wipe(part, File(part.path + ".v"), File(root, prefix(e) + e.path + RangedFetch.MAP_SUFFIX))
+        kept.delete()
+        return had
+    }
+
     /** A file the SDK made itself and checked (a program rebuilt from a delta): its size and SHA-256 are kept next to it
      *  (`<file>.target`), so it is known to be in place like a downloaded file. */
     fun recordBuilt(f: File, size: Long, sha256: String) {
@@ -847,6 +1268,12 @@ internal class ModelDownloader @JvmOverloads constructor(
         /** The headers and refusal rules of this file's requests: the downloader's own, or one file's of several at once
          *  ([ModelStore]). */
         auth: HeaderProvider? = headers,
+        /** SDK 4.0.5: this is the download's split file, and what its decide is told; null: not split. */
+        split: SplitPlan? = null,
+        /** SDK 4.0.5 (35.3 item 5): where this file's bytes are reported as a lane of the download's split file. */
+        lane: ((String, Int) -> Unit)? = null,
+        /** SDK 4.0.5: the download this file is one of, told what the file kept and started over. */
+        tally: DownloadTally? = null,
     ): DownloadResult {
         if (!ManifestVerifier.safePath(e.path) || !ManifestVerifier.safePath(e.localPath)) {
             throw RecognizerException.ManifestInvalid("bad path ${e.path}")
@@ -856,45 +1283,77 @@ internal class ModelDownloader @JvmOverloads constructor(
         synchronized(lock) {
             val t0 = System.nanoTime()
             if (isInPlace(e)) return DownloadResult(e.path, e.role, 0, e.size, 0, true, revision = revision)
-            val stats = FetchStats()
+            val stats = FetchStats(tally)
             // 28.4: the file's hosts, from the host that answered last
             val plan = hosts.plan()
+            var settled = false
+            // bytes an earlier call kept of the file
+            val kept = File(root, prefix(e) + e.path + ".part").let { it.isFile && it.length() > 0 }
             val result = try {
-                download(e, cancel, onProgress, t0, stats, plan, auth).copy(revision = revision).also {
-                    plan.ended(stats.retries, "download")
-                    plan.fileDone()
+                try {
+                    try {
+                        download(e, cancel, onProgress, t0, stats, plan, auth, split, lane) { settled = true }
+                    } catch (x: RecognizerException.ChecksumMismatch) {
+                        // SDK 4.0.5 (38.6 `hash`, vector relaunch `full_bad_hash`): the whole file was not the manifest's
+                        // with bytes an earlier call kept in it; they were dropped (`restarted.hash`), and the file is
+                        // fetched again from byte 0 at once, once. A file this call fetched whole and wrong fails.
+                        if (!kept || cancel?.isCancelled == true) throw x
+                        download(e, cancel, onProgress, t0, stats, plan, auth, split, lane) { settled = true }
+                    }.copy(revision = revision).also {
+                        plan.ended(stats.retries, "download", settle = !settled)
+                        plan.fileDone()
+                        // 34.9.7 item 2: a file that moved at least once, on the host of its last byte
+                        if (plan.movedOnce) plan.lastBytes?.let { h -> plan.outcome(h, "moved") }
+                        lastHost = plan.lastBytes ?: lastHost
+                    }
+                } catch (x: TajweedError) {
+                    // ended because another file of the same call failed: that file's error is the call's, and this one is
+                    // not a download that failed on its own
+                    if (cancel?.bySibling == true && cancel.isCancelled) throw x
+                    // 34.9.7 item 2: cancelled by the app, paused for want of a network, or failed by its last request's class
+                    val inFlight = plan.host(stats.retries)
+                    lastHost = inFlight
+                    when {
+                        cancel?.isCancelled == true -> plan.outcome(inFlight, "cancelled")
+                        plan.offline() -> plan.outcome(inFlight, "paused")
+                        else -> plan.outcome(inFlight, "failed", plan.lastClass ?: "no_answer")
+                    }
+                    val why = (x as? RecognizerException.DownloadFailed)?.reason ?: x.code
+                    // contract 24.2: the resumes made inside the call; 24.8: the failure's telemetry name; 28.7: the role, and
+                    // whether more than one host was asked
+                    x.cause40?.let { c -> if (c.retries == null && stats.retries > 0) x.cause40 = c.copy(retries = stats.retries) }
+                    x.cause40?.let { c -> if (c.hostRole == null && ai.quranlab.tajweedformer.cloud.ErrorRules.roleOfStage(c.stage, c.reason) == "models") x.cause40 = c.copy(hostRole = "models", fallback = plan.fallback()) }
+                    // 28.3: a refusal or a slow down ended the file on its host; a failure of the network on every attempt did not
+                    when {
+                        RetryPlan.resumable(x, plan.many) -> plan.unanswered("download")
+                        x.cause40?.reason in ENDED_BY_HOST -> plan.ended(stats.retries, "download")
+                    }
+                    val cause = ai.quranlab.tajweedformer.cloud.ErrorCause.of(x)
+                    val r = DownloadResult(e.path, e.role, stats.network.get(), e.size, stats.resumedFrom, false, why,
+                        (System.nanoTime() - t0) / 1_000_000, revision, stats.ranged, stats.protocols(),
+                        ai.quranlab.tajweedformer.cloud.ErrorRules.telemetryReason(cause.reason))
+                    SdkEvents.emit { it.onDownloadFinished(r) }
+                    throw x
                 }
-            } catch (x: TajweedError) {
-                // ended because another file of the same call failed: that file's error is the call's, and this one is
-                // not a download that failed on its own
-                if (cancel?.bySibling == true && cancel.isCancelled) throw x
-                val why = (x as? RecognizerException.DownloadFailed)?.reason ?: x.code
-                // contract 24.2: the resumes made inside the call; 24.8: the failure's telemetry name; 28.7: the role, and
-                // whether more than one host was asked
-                x.cause40?.let { c -> if (c.retries == null && stats.retries > 0) x.cause40 = c.copy(retries = stats.retries) }
-                x.cause40?.let { c -> if (c.hostRole == null && ai.quranlab.tajweedformer.cloud.ErrorRules.roleOfStage(c.stage, c.reason) == "models") x.cause40 = c.copy(hostRole = "models", fallback = plan.fallback()) }
-                // 28.3: a refusal or a slow down ended the file on its host; a failure of the network on every attempt did not
-                when {
-                    RetryPlan.resumable(x, plan.many) -> plan.unanswered("download")
-                    x.cause40?.reason in ENDED_BY_HOST -> plan.ended(stats.retries, "download")
-                }
-                val cause = ai.quranlab.tajweedformer.cloud.ErrorCause.of(x)
-                val r = DownloadResult(e.path, e.role, stats.network.get(), e.size, stats.resumedFrom, false, why,
-                    (System.nanoTime() - t0) / 1_000_000, revision, stats.ranged, stats.protocols(),
-                    ai.quranlab.tajweedformer.cloud.ErrorRules.telemetryReason(cause.reason))
-                SdkEvents.emit { it.onDownloadFinished(r) }
-                throw x
+            } finally {
+                // 38.8: what the file kept and started over counts for its download, however the file ended
+                tally?.file(stats)
             }
             SdkEvents.emit { it.onDownloadFinished(result) }
             return result
         }
     }
 
+    /** 34.9.7 item 3: the host of the last request of the last file this downloader fetched (a download's ready or
+     *  not_ready is counted on it). */
+    @Volatile var lastHost: String? = null
+
     private fun fail(e: ModelManifest.FileEntry, why: String, cause: Throwable? = null): Nothing =
         throw RecognizerException.DownloadFailed(e.path, why, cause).tagged(e.path, why, cause)
 
     private fun download(e: ModelManifest.FileEntry, cancel: Cancellation?, onProgress: ((DownloadProgress) -> Unit)?, t0: Long,
-                         stats: FetchStats, plan: FilePlan, auth: HeaderProvider?): DownloadResult {
+                         stats: FetchStats, plan: FilePlan, auth: HeaderProvider?, split: SplitPlan? = null,
+                         lane: ((String, Int) -> Unit)? = null, settledP: () -> Unit = {}): DownloadResult {
         val part = File(root, prefix(e) + e.path + ".part")
         val validator = File(root, prefix(e) + e.path + ".part.v")
         val map = File(root, prefix(e) + e.path + RangedFetch.MAP_SUFFIX)
@@ -902,39 +1361,80 @@ internal class ModelDownloader @JvmOverloads constructor(
         val progress = FileProgress(e, onProgress)
         // the file's resumes in this call ([RetryPlan]): the ranges and the one request count on the same five
         val resumes = Resumes(retry)
+        // 28.12 item 13: every byte written starts the file's no-progress clock again
+        progress.onBytes = resumes::progressed
         // the part's SHA-256, made as its bytes are written (4.0.1)
         val hash = PartHash(part)
-        val io = Io(e, part, validator, cancel, progress, stats, resumes, hash, auth, plan)
+        // 35: the split file of a download with more than one models host, large enough to be judged (35.5 item 2)
+        val session = split?.takeIf { plan.many && e.size >= it.constants.leftMin }?.let { SplitSession(it, e, part, plan, transport, auth, cancel, stats) }
+        val io = Io(e, part, validator, cancel, progress, stats, resumes, hash, auth, plan, session, lane)
+        session?.begin()
         try {
         // SPEC 16.7 item 3: ranges an earlier SDK stored (their map) are completed in their own ranges, not thrown away
         val stored = e.size <= ranges.threshold && map.exists() && RangedFetch.mapRangeSize(map) == RangePlan.COMPLETE_STORED.rangeSize
         if (e.size > ranges.threshold || stored) {
             val rp = if (stored) RangePlan.COMPLETE_STORED else ranges
             val parallel = if (transport.separateConnections) rp.parallel else 1
-            RangedFetch(e, part, validator, map, transport, auth, plan, rp, parallel, cancel, progress, stats, resumes, hash) { given, whole ->
+            RangedFetch(e, part, validator, map, transport, auth, plan, rp, parallel, cancel, progress, stats, resumes, hash) { given, whole, why ->
                 // one stream instead of ranges. [whole]: the whole file, and what the device holds stays until it is
-                // there; else the device holds one stream's prefix without a validator, and the stream goes on from it
+                // there ([why]: the 38.6 reason if it then takes their place); else the device holds one stream's prefix
+                // without a validator, and the stream goes on from it
+                io.wholeWhy = why
                 single(io, given, whole = whole)
             }.run()
         } else {
             // a part written in ranges (another plan, another SDK) is not continued as one stream
             if (map.exists()) {
+                val kept = if (part.isFile) part.length() else 0L
                 RangedFetch.wipe(part, validator, map)
                 hash.reset()
+                // 38.6 `map`: stored ranges this plan cannot continue from their map
+                if (kept > 0) stats.restart(Restart.MAP)
             }
             single(io, null, whole = false)
         }
+        } catch (x: Throwable) {
+            session?.close()
+            throw x
         } finally {
             stats.retries = resumes.generation
         }
         progress.end(part.length())
-        if (part.length() < e.size) fail(e, "the connection ended at ${part.length()} of ${e.size} bytes (the part is kept for a resume)")
+        if (part.length() < e.size) {
+            session?.close()
+            fail(e, "the connection ended at ${part.length()} of ${e.size} bytes (the part is kept for a resume)")
+        }
         // the size and SHA-256 of the part on the device: hashed while it was written, the rest (if any) read now
         val inFlight = hash.bytes
-        val (size, sha) = hash.finish()
-        if (size != e.size || sha != e.sha256.lowercase()) {
-            RangedFetch.wipe(part, validator, map)
-            throw RecognizerException.ChecksumMismatch(e.path).at("download", "hash")
+        try {
+            var (size, sha) = hash.finish()
+            var ok = size == e.size && sha == e.sha256.lowercase()
+            // 35.7 item 3: a file from two hosts that does not match is asked again, range by range, of the host that
+            // brought the most bytes; a second mismatch starts the file again without the host found bad
+            val decided = session != null && session.active
+            if (session != null && session.active) {
+                while (session.hash(ok)) {
+                    session.awaitIdle()
+                    if (cancel?.isCancelled == true) fail(e, "cancelled")
+                    hash.reset()
+                    val again = hash.finish()
+                    size = again.first; sha = again.second
+                    ok = size == e.size && sha == e.sha256.lowercase()
+                }
+                session.refusal?.let { throw it }
+                if (session.settledP) settledP()
+            }
+            if (!ok) {
+                // 34.9.1: a file whose SHA-256 is wrong at its end is bad_body once, on the host of its last byte (35.7
+                // decides it for a file its decide followed)
+                if (!decided) plan.lastBytes?.let { h -> plan.tapOfHost(h)?.fail("bad_body") }
+                RangedFetch.wipe(part, validator, map)
+                // 38.6 `hash`: the file starts over at the next call
+                stats.restart(Restart.HASH)
+                throw RecognizerException.ChecksumMismatch(e.path).at("download", "hash")
+            }
+        } finally {
+            session?.close()
         }
         val dst = local(e)
         dst.parentFile?.mkdirs()
@@ -962,11 +1462,14 @@ internal class ModelDownloader @JvmOverloads constructor(
                 }
             } catch (x: IOException) {
                 tmp.delete(); RangedFetch.wipe(part, validator, map)
+                // 38.6 `hash`: the bytes do not decode into the manifest's file
+                stats.restart(Restart.HASH)
                 fail(e, "gzip: ${x.message}", x)
             }
             val dsha = ModelManifest.hex(md.digest())
             if (n != d.size || dsha != d.sha256.lowercase()) {
                 tmp.delete(); RangedFetch.wipe(part, validator, map)
+                stats.restart(Restart.HASH)
                 fail(e, "the decoded file does not match the manifest (size $n, sha256 $dsha)")
             }
             move(tmp, dst)
@@ -1000,19 +1503,47 @@ internal class ModelDownloader @JvmOverloads constructor(
         var first = true
         var anew = whole
         while (true) {
+            // 35.8 (SDK 4.0.5): ranges a split left beside the part are joined once the part reaches them; without a
+            // part they belong to nothing
+            if (!part.exists()) SplitFiles.wipe(part) else if (io.split?.busy != true) joined(io)
             // 28.4: each resume asks the next model host (the g-th failure, the g-th host after the first, cycling)
             val g = resumes.generation
             // a whole answer with nothing on the device goes into the part itself: what it leaves is continued by Range
             val fresh = !part.exists()
             val failure = try {
-                once(io, answer, first, anew, g)
+                io.stop = e.size
+                // 28.12 item 13: the request's connect has at most what is left of the file's no-progress budget
+                val npLeft = resumes.connectLeftMs().coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                ai.quranlab.tajweedformer.cloud.ConnectBound.with(npLeft) { once(io, answer, first, anew, g) }
+                // the head ended at its stop (a cut of section 35, or the next range kept on the device): what the ranges
+                // bring is joined, and the file goes on from there without a resume (35.6: a cut is no failure)
+                val cut = io.head?.cutReached == true || (io.stop < e.size && part.isFile && part.length() >= io.stop)
+                io.head?.let { io.split?.ended(it, "done") }
+                io.head = null
+                val headEnd = if (part.isFile) part.length() else 0L
+                if (io.split != null) settleSplit(io) else if (part.isFile) joined(io)
                 if (part.isFile && part.length() == e.size) return
-                // the answer ended before the file did, without an error of the transport
+                if (cut || part.length() > headEnd) {
+                    answer?.close()
+                    answer = null
+                    first = false
+                    anew = false
+                    continue
+                }
+                // the answer ended before the file did, without an error of the transport (34.9.1: cut)
+                plan.tap(g, e.path)?.fail("cut")
                 RecognizerException.DownloadFailed(e.path, "network: the connection ended at ${part.length()} of ${e.size} bytes (the part is kept for a resume)",
                     IOException("the answer ended at byte ${part.length()}"))
             } catch (x: RecognizerException.DownloadFailed) {
+                io.head?.let { io.split?.ended(it, if (cancel?.isCancelled == true) "cancelled" else "broken") }
+                io.head = null
                 // a request that the cancel ended failed like a connection that dropped: it is the cancel, not the network
                 if (cancel?.isCancelled == true) fail(e, "cancelled")
+                // 35.5 item 9: while ranges of the split run, the head's remainder is theirs
+                if (io.split?.busy == true) {
+                    settleSplit(io)
+                    if (part.isFile && part.length() == e.size) return
+                }
                 if (!RetryPlan.resumable(x, plan.many)) {
                     // 34.6: a redirect or a page that is not the host's own, with no other host to ask, is unreachable too
                     plan.unreachable(g, x)
@@ -1025,7 +1556,8 @@ internal class ModelDownloader @JvmOverloads constructor(
             plan.failed(g, failure)
             answer = null
             first = false
-            if (fresh) anew = false
+            // what a whole answer left (into a new part, or beside the kept bytes and in their place, 38.6) goes on by Range
+            if (fresh || io.tookBeside) anew = false
             val more = try {
                 resumes.again(g) { if (cancel?.isCancelled == true || Thread.currentThread().isInterrupted) fail(e, "cancelled") }
             } catch (_: InterruptedException) {
@@ -1033,6 +1565,26 @@ internal class ModelDownloader @JvmOverloads constructor(
                 fail(e, "cancelled")
             }
             if (!more) throw failure
+            // 34.9.7 item 1: the order left the host of the request that ended unreachable for the next one
+            plan.moved(plan.host(g), plan.host(resumes.generation), plan.lastClass ?: "no_answer")
+        }
+    }
+
+    /** The split file's ranges are waited for and joined; a refusal one of them read is the call's (35.3 item 3). */
+    private fun settleSplit(io: Io) {
+        val s = io.split ?: return
+        s.awaitIdle()
+        if (io.cancel?.isCancelled == true) fail(io.e, "cancelled")
+        s.refusal?.let { throw it }
+        joined(io)
+    }
+
+    /** Joins the side files that start where the part ends (35.8). */
+    private fun joined(io: Io) {
+        try {
+            SplitFiles.join(io.part, io.hash)
+        } catch (x: IOException) {
+            fail(io.e, "cannot write ${io.e.path}: ${x.message}", x)
         }
     }
 
@@ -1051,6 +1603,10 @@ internal class ModelDownloader @JvmOverloads constructor(
      * - anything else is a failed attempt: it changes nothing on the device and counts against the file's resumes.
      *
      * [first]: the call's first request for the file (what the part holds then is what an earlier call left).
+     *
+     * SDK 4.0.5: a range of section 35 kept beside the part (its side file) bounds the request: it asks
+     * `bytes=start-(next-1)` and stops there. Without one (a file that was never split) the request is as before. The
+     * request is hedged (34.4) to the next host after 1.5 s without a status.
      */
     private fun once(io: Io, given: HttpResponse?, first: Boolean, whole: Boolean, g: Int) {
         val e = io.e
@@ -1067,79 +1623,130 @@ internal class ModelDownloader @JvmOverloads constructor(
                 // more bytes than the file has: it cannot be a prefix of the file (SPEC 16.1), and goes before the request
                 part.delete()
                 validator.delete()
+                SplitFiles.wipe(part)
                 io.hash.reset()
+                stats.restart(Restart.TOO_LONG)
                 start = 0
             }
             if (start == 0L) validator.delete()
-            if (first) stats.resumedFrom = start
+            // 38.8: what an earlier call left, the part and the ranges a split kept beside it (35.8) not joined yet
+            if (first) stats.resumedFrom = start + SplitFiles.sides(part).entries.filter { it.key > start }.sumOf { it.value.length() }
             io.progress.start(start)
             if (start >= e.size) return
         }
+        // 35.8: the next range a split left beside the part, where this request stops
+        val stop = if (start > 0) SplitFiles.nextSide(part, start) ?: e.size else e.size
+        io.stop = stop
         // the strong ETag of the answer that started the part, sent only to the host that gave it (28.4); a part without
         // one, or on another host, is resumed with the Range alone, and the size and SHA-256 decide
-        val stored = if (start > 0) plan.readValidator(validator)?.takeIf { it.second == plan.host(g) }?.first else null
+        var stored = if (start > 0) plan.readValidator(validator)?.takeIf { it.second == plan.host(g) }?.first else null
+        var second = false
         val r = given ?: run {
             val h = HashMap<String, String>()
             h["Accept-Encoding"] = "identity"
             if (start > 0) {
-                h["Range"] = "bytes=$start-"
+                h["Range"] = if (stop < e.size) "bytes=$start-${stop - 1}" else "bytes=$start-"
                 stored?.let { h["If-Range"] = it }
             }
-            modelRequest(transport, plan.url(g, e.path), e.path, h, io.auth, if (start > 0) setOf(200, 206, 416) else setOf(200), cancel, plan.tap(g, e.path))
+            val hedge = plan.hedge(g, e.path)?.alsoOnWon { second = true }
+            modelRequest(transport, plan.url(g, e.path), e.path, h, io.auth, if (start > 0) setOf(200, 206, 416) else setOf(200), cancel, plan.tap(g, e.path), hedge)
         }
+        // 34.4: the second host's answer is the file's from here (the plan moved on); a validator is one host's (28.4)
+        if (second) stored = null
+        io.host = plan.host(g)
+        lastHost = io.host
         stats.answer(r)
         // while the body is read, a cancel ends the answer: the read fails at once
         val reading = cancel?.whenCancelled { r.abort() }
+        // 38.6: why the kept bytes go if a whole file takes their place: the ranges' reason for a whole fetch they asked for
+        // ([Io.wholeWhy]), else a 200 to this request's If-Range (`validator`) or to its Range alone (`other`)
+        val why = if (anew) io.wholeWhy ?: Restart.OTHER else if (stored != null) Restart.VALIDATOR else Restart.OTHER
         try {
-            answered(io, r, start, stored, g)
+            answered(io, r, start, stop, stored, g, why)
         } finally {
             reading?.close()
         }
     }
 
-    /** What [once] does with the answer [r] to its request (a resume from [start] under the validator [stored]). */
-    private fun answered(io: Io, r: HttpResponse, start: Long, stored: String?, g: Int) {
+    /** What [once] does with the answer [r] to its request (a resume from [start] to [stop] under the validator [stored]);
+     *  [why]: the 38.6 reason counted when a whole answer takes the place of kept bytes. */
+    private fun answered(io: Io, r: HttpResponse, start: Long, stop: Long, stored: String?, g: Int, why: String = Restart.OTHER) {
         val e = io.e
         val part = io.part
         val validator = io.validator
         val plan = io.plan
+        // 34.9.1: a body that ended before its length is `cut`; a 2xx that is not the file is `bad_body` (a write on the
+        // device, a cancel and a cut of section 35 are in no class)
+        fun classed(cls: String) {
+            if (io.cancel?.isCancelled != true && io.head?.cutReached != true) plan.tap(g, e.path)?.fail(cls)
+        }
         r.use { resp ->
-            fun wrong(what: String): Nothing = throw AnswerRule.failed(e.path, what)
+            fun wrong(what: String): Nothing {
+                classed("bad_body")
+                throw AnswerRule.failed(e.path, what)
+            }
             val v = AnswerRule.validator(resp)
             when (resp.code) {
                 416 -> {
                     // the stored bytes run past the server's file: of what removes a one-stream part (SPEC 16.1), this is
-                    // the one that an answer gives. The call ends; the next one starts the file again
+                    // the one that an answer gives. The call ends; the next one starts the file again (34.9.1: http_4xx)
+                    classed("http_4xx")
                     part.delete()
                     validator.delete()
+                    SplitFiles.wipe(part)
                     io.hash.reset()
+                    io.stats.restart(Restart.TOO_LONG)
                     fail(e, "HTTP 416 for a resume at byte $start of ${e.size}: the partial file was removed")
                 }
                 206 -> {
-                    AnswerRule.range(resp, start, e.size - 1, e.size)?.let { wrong(it) }
+                    AnswerRule.range(resp, start, stop - 1, e.size)?.let { wrong(it) }
                     if (v != null && stored != null && v != stored) wrong("a range of another version of the file")
+                    // 35.6: the head of the split file, followed by its decide from its status on
+                    io.head = io.split?.head(io.host, start, stop, resp)
+                    var copied = false
                     try {
-                        // the digest holds the part's bytes up to here (an earlier call's are read once), then each
-                        // buffer as it is written
-                        io.hash.upTo(start)
-                        storeOut(part, true).use { out -> copy(io, resp, out, e.size - start, io.hash) }
+                        // SDK 4.0.5 (38.5 item 2): the bytes an earlier call kept are read into the digest beside the
+                        // body, never before it; each buffer goes in as it is written once the digest is up to it
+                        io.hash.beside(start)
+                        storeOut(part, true).use { out -> copy(io, resp, out, stop - start, io.hash, from = start) }
+                        copied = true
                     } catch (x: IOException) {
+                        if (x !is StoreWriteFailed) classed("cut")
                         // what arrived is the file's: the part stays for a resume
                         fail(e, "network: ${x.message}", x)
+                    } finally {
+                        io.hash.endBeside(stop = !copied)
                     }
                 }
                 200 -> {
                     AnswerRule.whole(resp, e.size)?.let { wrong(it) }
                     // beside the part when there is one: it is replaced only by a whole file
                     val beside = part.exists()
+                    // 38.6: the kept bytes a whole file beside them replaces (none: no file starts over)
+                    val kept = if (beside) part.length() else 0L
                     val target = if (beside) File(part.path + NEW_SUFFIX) else part
                     if (!beside) {
                         if (v != null) plan.writeValidator(validator, v, g) else validator.delete()
+                        // a whole answer into a new part is the split file's head too
+                        io.head = io.split?.head(io.host, 0, e.size, resp)
                     }
                     io.progress.start(0)
                     // a new part starts its digest over; a file beside the part has its own until it takes the place
                     val sink = if (beside) PartHash(target) else io.hash.also { it.reset() }
                     var more = false
+                    // SDK 4.0.5: a whole file written beside the part that is cut or ended
+                    // keeps what arrived, under its own validator, and takes the part's place: the old bytes go
+                    fun keepBeside() {
+                        if (!beside) return
+                        if (!target.isFile || target.length() <= 0) { target.delete(); return }
+                        move(target, part)
+                        io.hash.adopt(sink)
+                        if (v != null) plan.writeValidator(validator, v, g) else validator.delete()
+                        File(part.path + ".ranges").delete()
+                        SplitFiles.wipe(part)
+                        if (kept > 0) io.stats.restart(why) else io.stats.resumedFrom = 0
+                        io.tookBeside = true
+                    }
                     val got = try {
                         storeOut(target, false).use { out ->
                             val n = copy(io, resp, out, e.size, sink)
@@ -1148,10 +1755,11 @@ internal class ModelDownloader @JvmOverloads constructor(
                             n
                         }
                     } catch (x: IOException) {
-                        if (beside) target.delete()
+                        if (x is StoreWriteFailed) { if (beside) target.delete() } else keepBeside()
+                        if (x !is StoreWriteFailed) classed("cut")
                         fail(e, "network: ${x.message}", x)
                     } catch (x: TajweedError) {
-                        if (beside) target.delete()
+                        keepBeside()
                         throw x
                     }
                     if (more) {
@@ -1161,7 +1769,8 @@ internal class ModelDownloader @JvmOverloads constructor(
                     }
                     if (beside) {
                         if (got < e.size) {
-                            target.delete()
+                            keepBeside()
+                            classed("cut")
                             fail(e, "network: the connection ended at $got of ${e.size} bytes", IOException("the answer ended at byte $got"))
                         }
                         // whole: it takes the part's place, then its validator; the old part's map (ranges) goes last
@@ -1169,7 +1778,8 @@ internal class ModelDownloader @JvmOverloads constructor(
                         io.hash.adopt(sink)
                         if (v != null) plan.writeValidator(validator, v, g) else validator.delete()
                         File(part.path + ".ranges").delete()
-                        io.stats.resumedFrom = 0
+                        SplitFiles.wipe(part)
+                        if (kept > 0) io.stats.restart(why) else io.stats.resumedFrom = 0
                     }
                 }
                 else -> wrong("HTTP ${resp.code}")
@@ -1180,22 +1790,50 @@ internal class ModelDownloader @JvmOverloads constructor(
 
     /**
      * Copies at most [most] bytes of the answer's body to [out], counting them; returns how many came. Throws
-     * IOException when the transport fails, `download_failed` "cancelled" when the call was cancelled.
+     * IOException when the transport fails, `download_failed` "cancelled" when the call was cancelled. The split file's
+     * head writes through its decide ([SplitSession.write]): never at or past its stop, and a read that its cut ended is
+     * the end of the copy, not a failure.
      */
-    private fun copy(io: Io, resp: HttpResponse, out: FileOutputStream, most: Long, sink: PartHash): Long {
+    private fun copy(io: Io, resp: HttpResponse, out: FileOutputStream, most: Long, sink: PartHash, from: Long = -1): Long {
         val buf = ByteArray(BUFFER)
         var have = 0L
+        // [from]: a resume whose kept bytes are hashed beside the body ([PartHash.beside]): where the next byte goes
+        var at = from
+        fun digest(b: ByteArray, off: Int, n: Int) {
+            if (at < 0) sink.add(if (off == 0) b else b.copyOfRange(off, off + n), n) else {
+                sink.addAt(at, b, off, n)
+                at += n
+            }
+        }
+        val w = io.head
+        val s = io.split
         while (have < most) {
             if (io.cancel?.isCancelled == true || Thread.currentThread().isInterrupted) fail(io.e, "cancelled")
-            val n = resp.body.read(buf, 0, minOf(buf.size.toLong(), most - have).toInt())
+            val n = try {
+                resp.body.read(buf, 0, minOf(buf.size.toLong(), most - have).toInt())
+            } catch (x: IOException) {
+                if (w?.cutReached == true) break
+                throw x
+            }
             if (n < 0) break
-            // a write that fails is the device's store, not the network
-            try { out.write(buf, 0, n) } catch (x: IOException) { throw StoreWriteFailed(x) }
-            // the bytes just written, into the file's digest (4.0.1: no second read after the last byte)
-            sink.add(buf, n)
-            have += n
             io.stats.bytes(resp, n)
-            io.progress.add(n.toLong())
+            val k = if (w != null && s != null) {
+                // a write that fails is the device's store, not the network
+                s.write(w, buf, n) { b, off, len ->
+                    try { out.write(b, off, len) } catch (x: IOException) { throw StoreWriteFailed(x) }
+                    digest(b, off, len)
+                }
+            } else {
+                try { out.write(buf, 0, n) } catch (x: IOException) { throw StoreWriteFailed(x) }
+                // the bytes just written, into the file's digest (4.0.1: no second read after the last byte)
+                digest(buf, 0, n)
+                // 35.3 item 5: another file's bytes count in their host's rate for the split file
+                io.lane?.let { l -> try { l(io.host, n) } catch (_: Exception) {} }
+                n
+            }
+            have += k
+            io.progress.add(k.toLong())
+            if (w?.cutReached == true) break
         }
         return have
     }
@@ -1213,7 +1851,22 @@ internal class ModelDownloader @JvmOverloads constructor(
         val auth: HeaderProvider?,
         /** SDK 4.0.1: the file's model hosts; the g-th resume asks the g-th. */
         val plan: FilePlan,
-    )
+        /** SDK 4.0.5: the file's decide, when it is the download's split file. */
+        val split: SplitSession? = null,
+        /** SDK 4.0.5 (35.3 item 5): this file's bytes as a lane of the split file. */
+        val lane: ((String, Int) -> Unit)? = null,
+    ) {
+        /** The host of the request reading now. */
+        @Volatile var host: String = ""
+        /** The head's write state while the split file's decide follows it. */
+        @Volatile var head: SplitSession.Writer? = null
+        /** Where the head's request stops: the file's size, or the next range kept beside the part (35.8). */
+        @Volatile var stop: Long = 0
+        /** 38.6: why the ranges asked for the whole file in one stream, counted if it takes the kept bytes' place. */
+        @Volatile var wholeWhy: String? = null
+        /** A cut whole file took the kept bytes' place (38.6): the file goes on from it by Range, not whole again. */
+        @Volatile var tookBeside = false
+    }
 
     /** A file of the store opened for writing; a failure to open it is the store's ([StoreWriteFailed]). */
     private fun storeOut(f: File, append: Boolean): FileOutputStream = try {

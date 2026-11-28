@@ -145,11 +145,19 @@ class LeaseGraceTest : OpenChecked() {
             return HttpResponse(r.status, r.headers + ("retry-after" to "$ra"), r.body)
         }
 
+        /** The last scripted answer of the install's attest when it was a failure of the moment (no answer, a 5xx). */
+        private var failingAttest: Map<String, Any?>? = null
+
         private fun stubbed(path: String, rt: String?, body: Map<String, Any?>?): HttpResponse {
             val a = script.getOrNull(at)
             return if (a != null && rt == a["route"]) {
                 at++
+                if (rt == "attest") failingAttest = a.takeIf { it["answer"] in setOf("none", "stalled", "late") || ((it["status"] as? Double) ?: 0.0) >= 500 }
                 scripted(path, body, a)
+            } else if (rt == "attest" && failingAttest != null) {
+                // SDK 4.0.5 (ATTEST_40 40.2 item 3) tries the attest again within the call, seconds later: a server failing for
+                // the moment gives it the same answer
+                scripted(path, body, failingAttest!!)
             } else {
                 override?.invoke(path, body) ?: default(path, body)
             }
@@ -255,7 +263,10 @@ class LeaseGraceTest : OpenChecked() {
         })
         val l = LeaseClient(File(dir, "core"), SoftwareIdentity(File(dir, "core/keys")), FileStateVault(File(dir, "core/vault")),
             qapi, key, app, token = token, invalidateToken = { api.needToken = true }, adoptToken = {},
-            integrity = null, projectNumber = { null }, removeModels = { true }, clock = { clock.wallMs },
+            // a platform that can attest (Play answers; the stand-in judges it `att none`): its lease requests carry no
+            // `unattested` (ATTEST_40 40.3), which a 400 invalid_body of grace.json would ask again without (40.7)
+            integrity = ai.quranlab.tajweedformer.cloud.IntegrityProvider { h, _ -> "pi.$h" }, projectNumber = { 123L },
+            removeModels = { true }, clock = { clock.wallMs },
             hostClock = ({ clock.wallMs }) to ({ clock.bootMs }), onGrace = { reports += it }, graceWaitMs = waitMs, graceReuseMs = reuseMs)
             .also { clients += it }
         val pb = ProtectedBuild(dir, m, bytes, l)
@@ -609,16 +620,42 @@ class LeaseGraceTest : OpenChecked() {
     }
 
     /** A new lease client on the same storage: in this process (it shares a live Core of the folder), or with
-     *  [registry] another process's (its Core made again from the state saved). [offline]: nothing answers. */
-    private fun Setup.restart(offline: Boolean, registry: CoreRegistry = CoreRegistry.PROCESS): Setup {
+     *  [registry] another process's (its Core made again from the state saved). [offline]: nothing answers. [release]:
+     *  the app it runs in (another version after an update). */
+    private fun Setup.restart(offline: Boolean, registry: CoreRegistry = CoreRegistry.PROCESS, release: AppIdentity = app): Setup {
         api.override = if (offline) ({ _, _ -> throw IOException("offline") }) else null
         val l2 = LeaseClient(File(dir, "core"), SoftwareIdentity(File(dir, "core/keys")), FileStateVault(File(dir, "core/vault")),
-            QuranLabApi("http://stub", api.transport), key, app, token = { api.token() }, invalidateToken = { api.needToken = true }, adoptToken = {},
+            QuranLabApi("http://stub", api.transport), key, release, token = { api.token() }, invalidateToken = { api.needToken = true }, adoptToken = {},
             integrity = null, projectNumber = { null }, removeModels = { true }, clock = { clock.wallMs },
             hostClock = ({ clock.wallMs }) to ({ clock.bootMs }), onGrace = { reports += it }, graceWaitMs = 1_000, graceReuseMs = 60_000,
             registry = registry)
             .also { clients += it }
         return Setup(api, clock, l2, ProtectedBuild(dir, pb.manifest, pb.manifestBytes, l2), reports, dir)
+    }
+
+    /**
+     * ERRORS_40 24.14 item 5 beside 18.4.7.1: an install whose certificate says `att none`, now in another release of
+     * the app, 2 hours past its lease's exp. It does not attest again while that lease can still open in its grace (a new
+     * install key would leave the lease behind): the ask goes with the certificate in force, ends unreachable (a 503),
+     * and the open is in grace. A day later, past the grace window, it has nothing to lose: attested again, then asked.
+     */
+    @Test
+    fun anotherReleaseDoesNotAttestAwayALeaseInItsGrace() {
+        val s = install()
+        val next = s.restart(offline = false, release = AppIdentity("org.example.recite", "2.0"))
+        next.api.override = { path, _ -> if (path == "/v1/model-key") next.api.reply(503, mapOf("error" to "service_unavailable")) else null }
+        next.api.seen.clear()
+        assertTrue("open in grace", next.open().grace().first)
+        assertEquals("no attest while the lease can open in its grace: ${next.api.seen}", 0, next.api.seen.count { it == "attest" })
+        assertTrue(next.api.seen.toString(), "model-key" in next.api.seen)
+        next.clock.pass(86_400L * 1000)
+        next.api.seen.clear()
+        try { next.open() } catch (_: LeaseFailure) {}
+        val end = System.currentTimeMillis() + 10_000
+        while ("model-key" !in next.api.seen && System.currentTimeMillis() < end) Thread.sleep(20)
+        val seen = synchronized(next.api.seen) { next.api.seen.toList() }
+        assertEquals("attested again past the grace window: $seen", 1, seen.count { it == "attest" })
+        assertTrue("the attest before the ask: $seen", seen.indexOf("attest") in 0 until seen.indexOf("model-key"))
     }
 
     /** 13 hours into a 24-hour lease: past its refresh_after (12 h), still valid. */

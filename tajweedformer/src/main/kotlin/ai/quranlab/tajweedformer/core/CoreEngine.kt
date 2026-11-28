@@ -112,7 +112,7 @@ internal class ProtectedBuild(
                         throw x
                     }
                     OpenWait.isUiThread() -> if (leases.otherModelsOpen(c)) throw OpenWait.sessionOpen()
-                    !leases.awaitOtherModels(c, OpenWait.MS) -> throw OpenWait.sessionOpen()
+                    !leases.awaitOtherModels(c, OpenWait.boundMs) -> throw OpenWait.sessionOpen()
                 }
                 roots(c)
                 c.modelOpen(manifestBytes, context, threads, sampleRate, noPin) { leases.modelEnded(c) }
@@ -146,6 +146,9 @@ internal class ProtectedBuild(
 internal object OpenWait {
     /** The one bound of the wait (ms). */
     const val MS = 3_000L
+
+    /** The bound in force: [MS]; a test of what the wait does (not of its length) makes it a hang guard. */
+    @Volatile var boundMs: Long = MS
 
     private const val POLL_MS = 20L
 
@@ -184,7 +187,7 @@ internal object OpenWait {
             val (c, l) = p.busy ?: throw e
             p.busy = null
             if (e is CancellationException) throw e
-            val gone = withTimeoutOrNull(MS) {
+            val gone = withTimeoutOrNull(boundMs) {
                 while (l.otherModelsOpen(c)) delay(POLL_MS)
                 true
             } ?: false
@@ -215,6 +218,11 @@ internal fun interface RecitedFeed {
  * audio again from its start, its chunks replace the delivered ones ([TajweedEngineStream.takeRedo]), and the engine
  * runs later takes on the CPU. Every stream is destroyed before the model is closed, and the model is never closed
  * while a prepare runs.
+ *
+ * SDK 4.0.5, live promotion: a take that starts on the CPU engine while a build is being loaded is a
+ * [LiveRunner]; once the build is ready it rebuilds an accelerator stream from the take's audio on a thread of its own,
+ * beside the take's CPU stream (the Core allows an accelerator stream and a CPU stream live together; the one-stream
+ * guard stays the take's), checks it against the CPU's chunks, and moves the take to it at a pause.
  */
 internal class CoreTajweedEngine(
     private val build: ProtectedBuild,
@@ -226,7 +234,7 @@ internal class CoreTajweedEngine(
     constructor(build: ProtectedBuild, context: String, options: Recognizer.Options) :
         this(build, context, options.threads, options.sampleRate, options.noPin)
 
-    private var model: CoreModel? = build.open(context, CoreTopology.resolve(threads), sampleRate, when (noPin) { null -> -1; true -> 1; false -> 0 })
+    @Volatile private var model: CoreModel? = build.open(context, CoreTopology.resolve(threads), sampleRate, when (noPin) { null -> -1; true -> 1; false -> 0 })
 
     /** The rate the model was opened for (its resampler's input). */
     val sampleRate: Int = sampleRate
@@ -270,11 +278,147 @@ internal class CoreTajweedEngine(
         if (prepared != null) promoted = true
     }
 
-    /** The program released (a failed golden test): later takes run on the CPU. On the engine thread. */
+    /** The program released (a failed golden test): later takes run on the CPU. On the engine thread. A live attempt
+     *  that runs ends first (aborted), its accelerator stream destroyed: the Core releases no program under a stream. */
     override fun releaseAccelerator() {
         promoted = false
+        currentLive?.acceleratorGone()
         prepared = null
         model?.let { CoreNative.accelRelease(it.handle) }
+    }
+
+    // ---------------------------------------------------------------- live promotion (SDK 4.0.5, contract 30.13)
+
+    @Volatile override var live: LiveHooks? = null
+    @Volatile override var liveLoading: Boolean = false
+
+    /** The take on the CPU engine that may move to the accelerator (engine thread). */
+    private var currentLive: LiveRunner? = null
+
+    /** The engine as [LiveRunner] sees it: the program's readiness, its streams, the failover after a swap. */
+    private val liveEngine = object : LiveEngine {
+        override val ready: Boolean get() = promoted && prepared != null
+        override val loading: Boolean get() = liveLoading
+
+        override fun openAccelerator(heads: Int): RawStream = rawOn(Core.BACKEND_ACCEL, heads, recited = false)
+
+        override fun openCpu(heads: Int): RawStream = rawOn(Core.BACKEND_CPU, heads, recited = true)
+
+        override fun failedOver(why: String) {
+            promoted = false
+            try { onFailover(why) } catch (_: Exception) {}
+        }
+    }
+
+    private fun rawOn(backend: Int, heads: Int, recited: Boolean): RawStream {
+        val out = IntArray(2)
+        val s = CoreNative.streamCreateOn(m().handle, backend, out)
+        if (s == 0L) throw CoreException(out[0], 0, "qlc_stream_create_on")
+        return CoreRaw(s, heads, recited)
+    }
+
+    /**
+     * A take that may be promoted live: the take asked for the accelerator, none is promoted yet, the
+     * recognizer gave live hooks, and a build is being loaded or is prepared (so it may become ready during the take).
+     * The one-stream guard is the take's, for the whole take: the attempt's accelerator stream runs beside its CPU
+     * stream (the Core allows an accelerator stream and a CPU stream live together), and no golden run comes between.
+     */
+    override fun createStream(heads: Set<HeadId>, accelerator: Boolean, input: LiveInput): TajweedEngineStream {
+        val hooks = live
+        if (!accelerator || promoted || hooks == null || !(liveLoading || prepared != null)) return createStream(heads, accelerator)
+        if (!liveStream.compareAndSet(false, true)) throw RecognizerException.SessionActive()
+        try {
+            val mh = m().handle
+            val me = Thread.currentThread()
+            val k = synchronized(idleLock) { idle.also { idle = null } }
+            val kept = if (k != null && k.model == mh && k.thread === me) k.stream else {
+                k?.let { CoreNative.streamDestroy(it.stream) }
+                0L
+            }
+            val s = if (kept != 0L) {
+                CoreNative.streamReset(kept)
+                kept
+            } else {
+                StageClock.streamCreates.incrementAndGet()
+                val out = IntArray(2)
+                CoreNative.streamCreate(mh, out).takeIf { it != 0L } ?: throw RecognizerException.EngineFailed("qlc_stream_create: ${Core.statusName(out[0])}")
+            }
+            val mask = mask(heads + HeadId.BASE_HEADS)
+            val raw = try { CoreRaw(s, mask, recited = true) } catch (e: Throwable) {
+                CoreNative.streamDestroy(s)
+                throw e
+            }
+            val r = LiveRunner(raw, sampleRate, chunkMs, mask, hooks, input, liveEngine) { left ->
+                currentLive = null
+                // a take that ends on the CPU engine keeps its stream for the next take, as any CPU take
+                val h = (left as? CoreRaw)?.detach() ?: 0L
+                if (h != 0L) {
+                    val keptNow = model?.handle == mh && synchronized(idleLock) {
+                        if (idle == null) {
+                            idle = Idle(mh, h, Thread.currentThread())
+                            true
+                        } else false
+                    }
+                    if (!keptNow) CoreNative.streamDestroy(h)
+                } else {
+                    left?.close()
+                }
+                liveStream.set(false)
+            }
+            currentLive = r
+            return r
+        } catch (e: Throwable) {
+            liveStream.set(false)
+            throw e
+        }
+    }
+
+    /** A Core stream as [LiveRunner] drives it; [recited]: the take's recited journal is fed from it (CPU streams). */
+    private inner class CoreRaw(private var s: Long, private val heads: Int, private val recited: Boolean) : RawStream {
+        private var seen = 0
+
+        init {
+            if (CoreNative.streamSetHeads(s, heads) < 0) throw RecognizerException.EngineFailed("qlc_stream_set_heads refused")
+        }
+
+        private fun take(): List<HeadValues> {
+            val n = CoreNative.streamFrames(s)
+            if (n < 0) throw RecognizerException.EngineFailed("qlc_stream_heads failed")
+            if (n <= seen) return emptyList()
+            val out = chunks(s, seen, n)
+            seen = n
+            return out
+        }
+
+        override fun push(x: FloatArray, off: Int, n: Int): List<HeadValues> {
+            val r = CoreNative.streamPush(s, x, off, n)
+            if (r < 0) throw CoreException(r, 0, "qlc_stream_push")
+            return take()
+        }
+
+        override fun finish(): List<HeadValues> {
+            val r = CoreNative.streamFinish(s)
+            if (r < 0) throw CoreException(r, 0, "qlc_stream_finish")
+            return take()
+        }
+
+        override fun fed() {
+            if (recited && s != 0L) feed(s)
+        }
+
+        /** The stream's handle, given up (kept for the next take); 0 once closed. */
+        fun detach(): Long {
+            val h = s
+            s = 0
+            return h
+        }
+
+        override fun close() {
+            if (s != 0L) {
+                CoreNative.streamDestroy(s)
+                s = 0
+            }
+        }
     }
 
     /**
@@ -495,8 +639,12 @@ internal class CoreTajweedEngine(
         private var seen = 0
         private var onCpu = false
         private var redo = -1
-        private var audio = FloatArray(16_000)
-        private var audioN = 0
+        /** The take's audio for the failover, in blocks outside the Java heap where the platform has such memory (SDK
+         *  4.0.5: one array of a 20-minute take at 48 kHz was 230 MB on the app's heap, more than it may hold). */
+        private val audio = TakeAudio()
+        /** The take's audio could not be kept (no block from the platform or the heap): no failover for this take. */
+        private var audioLost = false
+        private var heapSaid = false
 
         init {
             if (CoreNative.streamSetHeads(s, heads) < 0) throw RecognizerException.EngineFailed("qlc_stream_set_heads refused")
@@ -505,10 +653,17 @@ internal class CoreTajweedEngine(
         override val backend: Backend get() = if (onCpu) Backend.CPU else Backend.NPU
 
         private fun keepAudio(x: FloatArray, off: Int, n: Int) {
-            if (onCpu || n <= 0) return
-            if (audioN + n > audio.size) audio = audio.copyOf(maxOf(audio.size * 2, audioN + n))
-            System.arraycopy(x, off, audio, audioN, n)
-            audioN += n
+            if (onCpu || n <= 0 || audioLost) return
+            val ok = audio.append(x, off, n)
+            if (audio.heapBlocks > 0 && !heapSaid) {
+                heapSaid = true
+                LiveDiagnosis.audioOnHeap()
+            }
+            if (!ok) {
+                // the take goes on on the accelerator; a failure of it later can no longer move it to the CPU engine
+                audioLost = true
+                LiveDiagnosis.audioDropped(audio.failure ?: "unknown")
+            }
         }
 
         private fun take(): List<HeadValues> {
@@ -522,6 +677,7 @@ internal class CoreTajweedEngine(
 
         /** The take moves to a CPU stream: its audio so far pushed again there; every chunk so far, to replace. */
         private fun failover(why: String): List<HeadValues> {
+            if (audioLost) throw RecognizerException.EngineFailed("the accelerator failed ($why) and the take's audio could not be kept for the CPU engine")
             CoreNative.streamDestroy(s)
             s = 0
             promoted = false
@@ -532,9 +688,11 @@ internal class CoreTajweedEngine(
             if (cpu == 0L) throw RecognizerException.EngineFailed("the accelerator failed ($why) and no CPU stream could take the take: ${Core.statusName(out[0])}")
             s = cpu
             if (CoreNative.streamSetHeads(s, heads) < 0) throw RecognizerException.EngineFailed("qlc_stream_set_heads refused")
-            if (audioN > 0 && CoreNative.streamPush(s, audio, 0, audioN) < 0) throw RecognizerException.EngineFailed("qlc_stream_push failed on the CPU")
-            audio = FloatArray(0)
-            audioN = 0
+            // the whole take again, a second at a time (its chunks are the same whatever the pieces)
+            audio.forEachPiece(maxOf(1, sampleRate)) { x, k ->
+                if (CoreNative.streamPush(s, x, 0, k) < 0) throw RecognizerException.EngineFailed("qlc_stream_push failed on the CPU")
+            }
+            audio.clear()
             seen = 0
             redo = 0
             return take()
@@ -573,10 +731,11 @@ internal class CoreTajweedEngine(
             CoreNative.streamReset(s)
             CoreNative.streamSetHeads(s, heads)
             seen = 0
-            audioN = 0
+            audio.clear()
         }
 
         override fun close() {
+            audio.clear()
             if (s != 0L) {
                 CoreNative.streamDestroy(s)
                 s = 0
@@ -589,6 +748,9 @@ internal class CoreTajweedEngine(
         // a prepare in progress ends first: the Core's model is never closed under it
         synchronized(prepareLock) {
             val mm = model ?: return
+            // a live attempt's accelerator thread that did not come back in time: a stream on a program
+            // never outlives its model
+            LiveThreads.await(LiveRunner.RELEASE_WAIT_MS)
             model = null
             promoted = false
             prepared = null

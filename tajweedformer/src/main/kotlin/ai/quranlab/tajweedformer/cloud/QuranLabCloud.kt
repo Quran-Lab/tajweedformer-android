@@ -116,6 +116,10 @@ internal class QuranLabCloud(val options: CloudOptions, val env: CloudEnvironmen
     /** The model a report names (24.2 `revision` and `build`): the version and build in use or being fetched. */
     @Volatile var reportModel: Pair<String?, String?>? = null
 
+    /** 24.2 `network` (Android 4.0.5, contract 28.12): the kind of network now, `wifi`, `cellular`, `other` or `none`;
+     *  null where the platform cannot tell (the desktop JVM). Read for a report only: it decides nothing (33.1). */
+    @Volatile var networkKind: () -> String? = { null }
+
     /** The app is in the foreground (24.6: the 30 s send point runs only then). The desktop JVM's launch says so. */
     @Volatile var inForeground = false
 
@@ -148,11 +152,14 @@ internal class QuranLabCloud(val options: CloudOptions, val env: CloudEnvironmen
         endpoints.configured = { config.current?.raw?.get("endpoints") }
         // 28.7: a request answered on another host after its first host was unreachable, one silent report per stage
         endpoints.onFailover = { f ->
-            f.stage?.let { stage -> silent(ErrorCause(stage, "failover", f.status, errorCode = f.reason, hostRole = f.role, fallback = true)) }
+            // 40.6: with the operation's chain so far (the first host's answer among its hops)
+            f.stage?.let { stage -> silent(ErrorCause(stage, "failover", f.status, errorCode = f.reason, hostRole = f.role, fallback = true, chain = f.chain)) }
         }
         // 34.6: the model requests' counts per `models` host, with the day's telemetry (the background job's too: its
         // Client is made the same way)
         endpoints.meter = telemetry
+        // 37 (SDK 4.0.5): every API request, per host and route
+        api.meter = telemetry
         // 28.11 items 2 and 3: a model file's 429, or 503 with Retry-After, holds its path on its host, across restarts
         endpoints.holds = holds
         // SDK 4.0 (owner, 11-16): anonymous analytics are always on; the signed config's flags.analytics is the only switch
@@ -383,6 +390,9 @@ internal class QuranLabCloud(val options: CloudOptions, val env: CloudEnvironmen
     fun refreshConfig(silentReport: Boolean = true): RemoteConfig? {
         if (key == null || stopped.get()) return config.current
         var answer: HttpResponse? = null
+        // 40.6: a config refresh is an operation of its own (its token and the config request): its failure carries its chain
+        val op = OpChain.begin()
+        fun chained(c: ErrorCause) = c.copy(chain = op.first.chain())
         return try {
             val pin = modelVersion
             // a pin changes the answer: never conditional on the ETag of an answer made for another pin
@@ -408,15 +418,17 @@ internal class QuranLabCloud(val options: CloudOptions, val env: CloudEnvironmen
             c
         } catch (e: ConfigRejected) {
             lastConfigError = "signature_invalid"
-            lastConfigCause = ErrorCause("config", e.reason, hostRole = QuranLabApi.ROLE, fallback = answer?.fallback ?: false)
+            lastConfigCause = chained(ErrorCause("config", e.reason, hostRole = QuranLabApi.ROLE, fallback = answer?.fallback ?: false))
             report("signature_invalid", "config:" + (e.message ?: "rejected").replace(' ', '_'))
             if (silentReport) silent(lastConfigCause!!)
             config.current.also { noteSdkLatest(it) }
         } catch (e: CloudException) {
             lastConfigError = e.api?.refusal ?: if (e.notPermitted) NOT_PERMITTED else "offline"
-            lastConfigCause = ErrorCause.ofCloud(e, ErrorRules.stageOfPath(e.path) ?: "config")
-            if (silentReport) silentCall(e, "config")
+            lastConfigCause = chained(ErrorCause.ofCloud(e, ErrorRules.stageOfPath(e.path) ?: "config"))
+            if (silentReport) silent(lastConfigCause!!)
             config.current.also { noteSdkLatest(it) }
+        } finally {
+            OpChain.end(op)
         }
     }
 
@@ -611,7 +623,10 @@ internal class QuranLabCloud(val options: CloudOptions, val env: CloudEnvironmen
         try {
             val firstLaunch = try { sharing.firstLaunch } catch (_: Exception) { false }
             val made = errors.occur(Day.of(env.clock()), c.stage, c.reason, code, c.httpStatus, firstLaunch, snapshot(c))
-            if (made) armErrorTimer()
+            // 34.9.2 item 5: the report of a download that just failed goes at once, not after 24.6's 30 s
+            if (made) {
+                if (env.clock() - downloadFailedAt in 0..DOWNLOAD_REPORT_WINDOW_MS) sendSoon(false, true) else armErrorTimer()
+            }
         } catch (_: Exception) {
         }
     }
@@ -626,7 +641,11 @@ internal class QuranLabCloud(val options: CloudOptions, val env: CloudEnvironmen
         (c.hostRole ?: ErrorRules.roleOfStage(c.stage, c.reason))?.let { role ->
             d["host_role"] = role
             d["fallback"] = c.fallback ?: false
+            // 24.2 `network` (Android 4.0.5): the kind of network as the request failed
+            try { networkKind()?.takeIf { it in ErrorRules.NETWORKS }?.let { d["network"] = it } } catch (_: Exception) {}
         }
+        // 40.6: an occurrence's field (a later occurrence of the signature that day replaces it with its own)
+        c.chain?.let { d["chain"] = it }
         val (version, build) = reportModel ?: currentConfig?.let { it.recommendedVersion to it.recommendedRevision } ?: (null to null)
         version?.let { d["revision"] = it }
         build?.let { d["build"] = it }
@@ -635,6 +654,54 @@ internal class QuranLabCloud(val options: CloudOptions, val env: CloudEnvironmen
         env.device.abi?.let { d["abi"] = it }
         try { if (env.storage.isDirectory) d["storage_free"] = ErrorRules.storageFree(env.storage.usableSpace) } catch (_: Exception) {}
         return d
+    }
+
+    /**
+     * Plan A2 (SDK 4.0.5): the API connection is opened while the Client starts ([QuranLabApi.preconnect], on a thread
+     * of its own, never waited for), so the launch's first call finds it and its TLS in the pool. Not for a Client
+     * without a key or with network calls stopped, and only on the SDK's own transport (a test's stand-in transport keeps
+     * its request counts).
+     */
+    fun preconnect() {
+        if (key == null || stopped.get() || env.http !is UrlConnectionTransport) return
+        try { Thread({ api.preconnect() }, "tajweedformer-preconnect").apply { isDaemon = true }.start() } catch (_: Exception) {}
+    }
+
+    /** 34.9.2 item 5: when the last download that failed ended (a report its failure makes is sent at once). */
+    @Volatile private var downloadFailedAt = Long.MIN_VALUE / 2
+
+    /**
+     * Contract 34.9.2 (SDK 4.0.4's, in Android from 4.0.5): a download of model files ended (the CPU set, an
+     * accelerator's build, another context's files; done, or failed to its caller). Today's host counts not yet sealed
+     * are sealed alone ([Telemetry.sealHosts], at most 4 a UTC day) and sent at once with the bodies already waiting,
+     * oldest first; a failed download's error reports go right after them, in place of 24.6's 30 s. Nothing else a send
+     * point does happens here. With telemetry off there is no hosts body, and the error reports still go (unless
+     * `flags.issues` is false).
+     */
+    fun downloadEnded(failed: Boolean) {
+        if (key == null || stopped.get()) return
+        val sealed = currentConfig?.flags?.analytics != false && telemetry.sealHosts(TelemetryContext(env.app, env.device))
+        if (failed) downloadFailedAt = env.clock()
+        if (sealed || failed) sendSoon(sealed, failed)
+    }
+
+    /** 34.9.2: what the send after a download sends, off the caller's thread. */
+    private fun sendSoon(telemetryToo: Boolean, errorsToo: Boolean) {
+        try {
+            errorTimer.execute {
+                try { sendAfterDownload(telemetryToo, errorsToo) } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    @Synchronized
+    private fun sendAfterDownload(telemetryToo: Boolean, errorsToo: Boolean) {
+        if (key == null || stopped.get()) return
+        val flags = currentConfig?.flags
+        if (telemetryToo && telemetry.enabled && flags?.analytics != false && env.clock() >= telemetryRetryAt && eventsSlowDown.allowed()) sendTelemetry()
+        // 24.5's limits and a 429's wait (24.6) still hold
+        if (errorsToo && options.issueReports && flags?.issues != false && issuesSlowDown.allowed()) errorsSent += sendErrors()
     }
 
     /** 24.6: one timer for the SDK, 30 s after an occurrence that made a new report, while the app is in the foreground. */
@@ -692,6 +759,7 @@ internal class QuranLabCloud(val options: CloudOptions, val env: CloudEnvironmen
         telemetry.fallback(revision, context, from, reason, build)
     }
     override fun onDownload(e: TajweedObserver.Download) = telemetry.download(e)
+    override fun onDownloadEnded(e: TajweedObserver.DownloadEnded) = telemetry.downloadEnded(e)
     override fun onSessionStart(e: TajweedObserver.SessionStart) {
         telemetry.sessionStart(e)
         sharing.sessionStarted(e)
@@ -723,6 +791,9 @@ internal class QuranLabCloud(val options: CloudOptions, val env: CloudEnvironmen
 
         /** 24.6: an occurrence that made a new report is sent this long after it, while the app is in the foreground. */
         const val ERROR_SEND_DELAY_MS = 30_000L
+
+        /** 34.9.2 item 5: a report made this soon after a download failed is that failure's, sent at once. */
+        const val DOWNLOAD_REPORT_WINDOW_MS = 10_000L
 
         @JvmStatic fun install(c: QuranLabCloud?) { shared = c }
     }

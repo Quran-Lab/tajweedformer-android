@@ -1,17 +1,27 @@
 package ai.quranlab.tajweedformer
 
+import ai.quranlab.tajweedformer.cloud.AppIdentity
+import ai.quranlab.tajweedformer.cloud.DeviceProfile
+import ai.quranlab.tajweedformer.cloud.Promo
+import ai.quranlab.tajweedformer.cloud.Telemetry
+import ai.quranlab.tajweedformer.cloud.TelemetryContext
+import ai.quranlab.tajweedformer.cloud.TwoContextKit
 import ai.quranlab.tajweedformer.core.AcceleratorHost
 import ai.quranlab.tajweedformer.core.AcceleratorPlan
 import ai.quranlab.tajweedformer.core.AcceleratorRecords
 import ai.quranlab.tajweedformer.core.Core
 import ai.quranlab.tajweedformer.core.CoreException
+import ai.quranlab.tajweedformer.core.CoreLibrary
 import ai.quranlab.tajweedformer.core.GoldenRuns
 import ai.quranlab.tajweedformer.core.PromotionInfo
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
@@ -231,5 +241,78 @@ class LeaseNoAccelTest : OpenChecked() {
         for (k in stored.keys) assertNull(k, records.entry(k))
         assertEquals(AcceleratorRecords.UNSUPPORTED, records.entry("other:npu:tensor_g4:c16_l64")!!["state"])
         assertEquals("once", 0, records.migrateLeaseNoAccel())
+    }
+
+    /**
+     * SDK 4.0.5 (ACCEL_40 21.2, 21.6 item 1): the state is counted under `not_attested`, the 19th reason, behind
+     * [Promo.sendNotAttested] (on: the server takes it since 2026-11-23); switched off it is counted as `denylist`, as
+     * 4.0.2 to 4.0.4 counted it. Either way one count, at the download stage.
+     */
+    @Suppress("UNCHECKED_CAST")
+    @Test
+    fun theLeaseStateIsNotAttestedAndDenylistWithTheSwitchOff() {
+        assertEquals("the 19 reasons in the server's order", listOf("network", "storage", "verify", "compile_error", "compile_timeout",
+            "load_error", "crash", "hang", "non_finite", "golden_mismatch", "cpu_mismatch", "failover", "denylist", "other",
+            "slower_than_cpu", "firmware", "dispatch", "interrupted", "not_attested"), Promo.REASONS)
+        assertTrue("on by default", Promo.sendNotAttested)
+        val ctx = TelemetryContext(AppIdentity("org.example.recite", "1.0"), DeviceProfile("Pixel9", "tensor_g4", 16, "16"))
+        fun counted(send: Boolean): Map<String, Any?> {
+            val was = Promo.sendNotAttested
+            Promo.sendNotAttested = send
+            try {
+                val t = Telemetry(File(temp(), "telemetry")) { 1_800_000_000_000L }
+                t.promotion(PromotionInfo("tensor_g4", "b".repeat(40), "c16_l64", promoted = false, failedAt = "download",
+                    reason = Promo.NOT_ATTESTED, detail = AcceleratorRecords.LEASE_NO_ACCEL, version = "4.0.0"))
+                return (t.peek(ctx)!!["promotions"] as List<Map<String, Any?>>).single()
+            } finally {
+                Promo.sendNotAttested = was
+            }
+        }
+        val on = counted(true)
+        assertEquals(mapOf("not_attested" to 1.0), on["reasons"])
+        assertEquals(mapOf("download" to 1.0), on["failed_at"])
+        val off = counted(false)
+        assertEquals(mapOf("denylist" to 1.0), off["reasons"])
+        assertEquals(mapOf("download" to 1.0), off["failed_at"])
+    }
+
+    /**
+     * SDK 4.0.5: through the public Client with the REAL Core (TwoContextKit), an install whose lease allows no
+     * accelerator program, on a phone the build has an NPU program for: the program is never fetched, and
+     * `model.backend` and `diagnose().backend` are the CPU with reason `not_attested` (the reason Apple 4.0.5 gives).
+     * A lease that allows programs (the next refresh) ends it.
+     */
+    @Test
+    fun theBackendSaysNotAttestedUntilALeaseAllowsPrograms() = runBlocking {
+        assumeTrue("the host Core is not built (scripts/build_host_core.sh): ${CoreLibrary.loadError}", CoreLibrary.available)
+        val kit = TwoContextKit()
+        var c: TajweedClient? = null
+        try {
+            withTimeout(120_000) {
+                kit.leaseFlags = 0
+                // every lease due for refresh at once: the next tick asks for a new one
+                kit.refreshAfterS = 0
+                c = kit.client(soc = "tensor_g4")
+                val m = c!!.model()
+                fun waitFor(what: () -> Boolean) {
+                    val end = System.currentTimeMillis() + 30_000
+                    while (!what() && System.currentTimeMillis() < end) Thread.sleep(50)
+                }
+                waitFor { m.backend.reason == "not_attested" }
+                assertEquals(TajweedBackend(TajweedBackend.Kind.CPU, "cpu", TajweedBackend.Stage.CPU, "not_attested"), m.backend)
+                assertEquals(m.backend, c!!.diagnose().backend)
+                assertTrue("no program while the lease allows none", kit.served.requests.none { it.path == kit.program })
+                // a lease with bit 3 at the next refresh: the reason goes
+                kit.leaseFlags = 8
+                c!!.tick()
+                waitFor { m.backend.reason == null }
+                assertEquals(TajweedBackend(TajweedBackend.Kind.CPU, "cpu", TajweedBackend.Stage.CPU), m.backend)
+                assertEquals(m.backend, c!!.diagnose().backend)
+                m.close()
+            }
+        } finally {
+            try { c?.close() } catch (_: Exception) {}
+            kit.close()
+        }
     }
 }

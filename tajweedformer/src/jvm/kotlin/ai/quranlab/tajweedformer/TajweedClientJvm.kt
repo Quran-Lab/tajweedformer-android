@@ -5,6 +5,7 @@ package ai.quranlab.tajweedformer
 import ai.quranlab.tajweedformer.cloud.AppIdentity
 import ai.quranlab.tajweedformer.cloud.CloudEnvironment
 import ai.quranlab.tajweedformer.cloud.DeviceProfile
+import ai.quranlab.tajweedformer.core.StickyBootId
 import ai.quranlab.tajweedformer.sharing.FileContributorKeyStore
 import ai.quranlab.tajweedformer.sharing.PlainSecretBox
 import java.io.File
@@ -48,15 +49,25 @@ public fun TajweedClient(key: String, storage: File, options: TajweedClientOptio
     )
     // SDK 4.0: the install's keys are software P-256 keys in the storage folder, and the
     // boot's id is the system's (Linux) or the boot's start to the minute
-    return TajweedClient(key, options, ClientPlatform(cloud = env, bootId = bootId()))
+    return TajweedClient(key, options, ClientPlatform(cloud = env, bootId = bootId(dir)))
 }
 
-/** The boot's id for the Core's clock: Linux's boot_id, else the boot's start to the minute (SHA-256 of either). */
-internal fun bootId(): ByteArray {
+/**
+ * The boot's id for the Core's clock: Linux's boot_id, else the boot's start to the minute (SHA-256 of either). The
+ * second is a guess a wall clock change moves without a reboot, and Core c3 adds the whole uptime at each change (the
+ * fault of 11-25): it is kept across launches in the storage folder while the boot clock goes on (SDK 4.0.5, spec fix
+ * 17, [StickyBootId]). A Core of spec fix 17 reads no boot id.
+ */
+internal fun bootId(storage: File, nowMs: Long = System.nanoTime() / 1_000_000, kernel: File = File("/proc/sys/kernel/random/boot_id")): ByteArray {
     val text = try {
-        File("/proc/sys/kernel/random/boot_id").takeIf { it.isFile }?.readText()?.trim()
+        kernel.takeIf { it.isFile }?.readText()?.trim()
     } catch (_: Exception) {
         null
-    } ?: "boot-at:${(System.currentTimeMillis() - System.nanoTime() / 1_000_000) / 60_000}"
-    return java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+    }
+    if (text != null) return sha256Utf8(text)
+    return StickyBootId.process(File(storage, "core/boot-id"), nowMs) {
+        sha256Utf8("boot-at:${(System.currentTimeMillis() - System.nanoTime() / 1_000_000) / 60_000}")
+    }
 }
+
+private fun sha256Utf8(text: String): ByteArray = java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))

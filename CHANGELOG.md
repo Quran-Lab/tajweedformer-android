@@ -1,11 +1,78 @@
 # Changelog
 
-## Unreleased
+## 4.0.5
 
-- Licence: from the next release, the SDK and the model are under the Quran-Lab No-Profit License 1.3 (NPL-1.3),
-  which replaces NPL-1.2. NPL-1.3 forbids using the model or its outputs to train other models without Quran Lab's
-  written permission, and TajweedFormer V4 and later models are used only through the SDK. The licence's Changes
-  paragraph lists the rest.
+For learners on slow mobile networks. No change is needed in an app.
+
+- **Slow networks get their model.** On a mobile network where a connection takes more than a few seconds to open,
+  4.0.3 gave up on each of Quran Lab's servers in turn, and `model()` failed with `needs_connection` while the
+  internet worked. A server that is slow to connect is now never given up for being slow: the SDK tries another server
+  beside it and goes on with whichever connects first, and a request has 30 seconds before it fails. This holds for
+  every call to Quran Lab (the config, the attestation, the lease) and for every model file. Offline, a call still
+  fails at once. A model file that brings no new byte for 60 seconds, across its retries, ends the download, so a
+  network that takes the connection and never answers fails in about a minute; a slow download that keeps bringing
+  bytes goes on. `errorCause.reason` is `connect_timeout` when no server connected in time, apart from `network`, and
+  the error report of a failed request says which kind of network the phone had (Wi-Fi, mobile, other or none).
+- **A slow download server is passed by.** A request for a model file that a server is slow to answer also goes to
+  another server; the first answer decides and the other request is cancelled.
+- **Faster first calls.** Calls to Quran Lab's API keep their connection, so the launch's later calls (the
+  attestation, the lease) need no new DNS lookup, TCP connection or TLS handshake, and the Client opens that
+  connection while it starts. 4.0.3 could close the connection after every call.
+- **A download goes on at the next start.** A Client made while a download is owed goes on with it at once, on a
+  thread of its own, without waiting for `model()` or `prefetch()` and without asking for the config first; a
+  `prefetch()` made meanwhile reports that download's progress. Every download is owed this way until it is complete:
+  the model's files, another context's files, the reference data and an accelerator program; a failure, no network, a
+  cancelled call or the Client's close keep it. When no lease in force names the model's folder, the lease is asked
+  beside the first request, not before it. The bytes already on the phone are checked beside the transfer, not read
+  whole before it. A background run that the system stops keeps every byte and is tried again.
+- **Attestation that survives a flaky network.** Nothing waits for the attestation where the app does not need it:
+  the model is asked for at once and the attestation follows in the background, as soon as the phone's network comes
+  back too; once it succeeds the install takes the full lease. In a strict app the SDK attests an install before it
+  asks for its lease, and a network moment no longer leaves an install unattested: the attestation is tried again
+  within the call, then in the background, with the same key, and no unattested certificate is made meanwhile. A
+  lease the install holds keeps opening the model while it retries. An install refused with
+  `lease_attestation_required` that can attest now attests and asks again at once. Where a phone cannot attest (no
+  hardware attestation and no Play Integrity, or Play not on the phone), the lease request says why.
+- **Strict apps say what to do.** Every app registered from 23 November 2026 on is strict: its production installs
+  get the model only once they are attested. An install that is not gets `server_rejected` with the reason
+  `lease_attestation_required`, and the error's fix says what to do: register the SHA-256 fingerprints of your app
+  signing key and upload key (Play Console, App integrity) on the app's production key at
+  https://sdk.quranlab.ai/keys, and on an emulator use the development key. It is not a stop: nothing is removed, and
+  a lease the install holds keeps opening the model until it ends. For 10 minutes after that answer the SDK gives the
+  same error without asking again, unless the app's version or build changed.
+- **Errors that say why.** An answer the SDK does not take names the check it failed (`errorCause.errorCode`, reason
+  `invalid_answer`), the error reports carry the chain of what failed before it, and `diagnose()` gains
+  `protected.attestation` and `protected.lastFailure`. Nothing changes for an app.
+- **A model build this SDK cannot run ends the call at the first server.** When the build Quran Lab's config names
+  is one this SDK cannot run (a newer minimum SDK, another engine format), `model()` still fails with
+  `model_incompatible`, but no longer asks every other server for the same signed file first, and the error's cause
+  says `fallback` false. Nothing changes for an app.
+- **A lease no longer ends early when the clock changes.** On a phone whose system gives no boot count
+  (`Settings.Global.BOOT_COUNT`), the SDK told the Core about restarts by the time of the boot, which a change of the
+  clock moves: the Core took each change for a restart, so a lease the app held could end early and a fresh one could
+  be refused as expired. The SDK now keeps that boot's id from launch to launch while the phone's uptime has not gone
+  back, so only a real restart counts as one. Phones that give a boot count, nearly all, were never affected.
+- **Live promotion, for when an NPU build is served.** Quran Lab serves no NPU program on Android today and its
+  signed config keeps the NPU off, so every take runs on the CPU engine and nothing changes yet. Once an NPU build is
+  served, a take that started on the CPU engine while the build was still loading moves to the NPU during the take,
+  at a chunk boundary, after both engines agree on a window of chunks within the build's signed tolerance;
+  `BackendChanged(backend, fromChunk)` says where, and no chunk is handed out twice. It never happens in battery
+  saver, on a low battery, on a hot phone, in a stall or near a take's end, and a phone that cannot give the memory
+  for a take's audio never ends the take for it. Quran Lab's signed config can turn it off. An install whose lease
+  allows no accelerator program downloads none, and `model.backend` gives the reason `not_attested`.
+- **An NPU build's preparation that the lock or the app's leaving cuts is no longer held against it.** Also for when
+  an NPU build is served. Android stops an app's work soon after the app leaves the screen, and a preparation under way
+  then ran out of time and kept the phone off the NPU for 30 days. A preparation that fails while the phone locked or
+  the app left is now not counted at all: the SDK prepares again once the phone is unlocked and the app is in front,
+  at most 3 times a run. The daily statistics count such cuts apart (`not_now`).
+- **More in the daily statistics, counts only.** With no identifier, address or path: per Quran Lab API route, how
+  its calls went (requests, failures by class, time buckets, new or reused connections); the time from the first ask
+  to a ready model; per download server, the failures by class, the protocol, where requests moved and how downloads
+  ended; and how downloads went on after a cut. An install that is idle sends nothing. Nothing changes for an app.
+- **Licence:** the SDK and the model are now under the Quran-Lab No-Profit License 1.3 (NPL-1.3), which replaces
+  NPL-1.2. NPL-1.3 forbids using the model or its outputs to train other models without Quran Lab's written
+  permission, and TajweedFormer V4 and later models are used only through the SDK. The licence's Changes paragraph
+  lists the rest.
 
 ## 4.0.3
 

@@ -143,7 +143,7 @@ class SharingOffTest(private val name: String, @Suppress("unused") private val r
         stub.skewMs += TakeJoin.DEFAULT_WINDOW_MS + 1
         c.sharing.checkJoinWindow()
         val capture = c.sharing.lastCapture ?: throw AssertionError("no recording was made")
-        capture.await()
+        capture.await(GUARD_MS)
         // the outbox picks it up now, so the recordings are sent in the order they were made
         if (c.sharing.outbox.item(capture.id) == null) throw AssertionError("the recording ${capture.id} is not in the outbox")
         return capture.id
@@ -211,7 +211,7 @@ class SharingOffTest(private val name: String, @Suppress("unused") private val r
     private fun uploaded(c: QuranLabCloud, id: String) = c.sharing.outbox.item(id)?.status == Contribution.Status.UPLOADED
 
     /** Waits, at most [ms], until [done] says so. */
-    private fun until(ms: Long = 20_000, done: () -> Boolean): Boolean {
+    private fun until(ms: Long = GUARD_MS, done: () -> Boolean): Boolean {
         val end = System.nanoTime() + ms * 1_000_000
         while (System.nanoTime() < end) {
             if (done()) return true
@@ -260,7 +260,7 @@ class SharingOffTest(private val name: String, @Suppress("unused") private val r
         val hold = StubQlab.Hold(beforeBody = body) { m, p -> kind(m, p) == which }
         stub.hold = hold
         val task = thread(name = "test-upload") { c.sharing.outbox.drain(ignoringBackoff = true) }.also { threads += it }
-        if (!hold.arrived.await(30, TimeUnit.SECONDS)) throw AssertionError("${case.name}: no ${case.held} request was made")
+        if (!hold.arrived.await(GUARD_MS, TimeUnit.MILLISECONDS)) throw AssertionError("${case.name}: no ${case.held} request was made")
         // the body-held PUT: the client fills the connection's buffers and then waits in its write, the file open
         if (body) Thread.sleep(150)
         // the encoder has work when the learner says no (an app that hands over a long buffer)
@@ -312,7 +312,7 @@ class SharingOffTest(private val name: String, @Suppress("unused") private val r
             jobs.auto = true
             if (askedForAPass) jobs.scheduleUploads(c)
             hold.release.countDown()
-            task.join(20_000)
+            task.join(GUARD_MS)
             val up = until { uploaded(c, old[0]) && stub.segments(old[0]).size == 2 }
             check("queue_resumes", askedForAPass && up) {
                 "the SDK asked for a pass: $askedForAPass; the recording that was in flight: ${c.sharing.outbox.item(old[0])}, ${stub.segments(old[0]).size} of 2 segments at the storage"
@@ -336,15 +336,15 @@ class SharingOffTest(private val name: String, @Suppress("unused") private val r
 
         // the held request is let go and answers
         hold.release.countDown()
-        task.join(20_000)
+        task.join(GUARD_MS)
         val returned = !task.isAlive
         if (body) {
             // what the storage got of the segment that was being sent: all of it, or what had left when it was ended
-            hold.handled.await(30, TimeUnit.SECONDS)
+            hold.handled.await(GUARD_MS, TimeUnit.MILLISECONDS)
             println("SHARING_OFF_BYTES case=${case.name} cut=${hold.cut} bytes=${hold.cutBytes}")
         }
         // the open recording's encoder ends, the passes the SDK asked for are through, and one more pass runs
-        c.sharing.lastCapture?.await()
+        c.sharing.lastCapture?.await(GUARD_MS)
         val idle = jobs.idle()
         if (returned && idle) c.sharing.outbox.drain()
         val after = seen().drop(n0).filter { kind(it) != null }
@@ -396,7 +396,7 @@ class SharingOffTest(private val name: String, @Suppress("unused") private val r
         var result: Sharing.Deletion? = null
         var thrown: Throwable? = null
         val delete = thread(name = "test-delete") { try { result = c.sharing.deleteEverything() } catch (e: Throwable) { thrown = e } }.also { threads += it }
-        if (!hold.arrived.await(30, TimeUnit.SECONDS)) throw AssertionError("${case.name}: the server was not asked")
+        if (!hold.arrived.await(GUARD_MS, TimeUnit.MILLISECONDS)) throw AssertionError("${case.name}: the server was not asked")
         val n0 = seen().size
         val pass = thread(name = "test-upload") { c.sharing.outbox.drain() }.also { threads += it }
         pass.join(20_000)
@@ -441,6 +441,10 @@ class SharingOffTest(private val name: String, @Suppress("unused") private val r
             Json.parse(SharingOffTest::class.java.getResourceAsStream("/vectors30/sharing_off.json")!!.use { it.readBytes().toString(Charsets.UTF_8) }) as Map<String, Any?>
 
         private val BOUND_MS = (VECTOR["off_bound_ms"] as Double).toLong()
+
+        /** The hang guard of the test's own waits (an encoder, a request, a pass): never a bound of the SDK's (that is
+         *  the vector's [BOUND_MS]), and long enough for a CI runner under load (30 s ran out there, 11-24). */
+        private const val GUARD_MS = 120_000L
 
         @Suppress("UNCHECKED_CAST")
         private val SHARED: List<Case> = (VECTOR["cases"] as List<Map<String, Any?>>).map { c ->

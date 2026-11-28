@@ -97,9 +97,12 @@ class ErrorReportStagesTest : OpenChecked() {
         assertEquals(listOf("none", "download_failed"), sent.map { it["code"] })
         val b = sent.last()
         checkBody(b)
-        // 4.0.1: a report of a request to Quran Lab's hosts names its role, and that one host was asked
+        // 4.0.1: a report of a request to Quran Lab's hosts names its role, and that one host was asked;
+        // 4.0.5 (ATTEST_40 40.6): with the config refresh's chain, its one host (the stand-in, not a quranlab.ai host)
         assertEquals(mapOf("stage" to "config", "reason" to "http", "http_status" to 503.0, "count" to 1.0, "first_launch" to false,
-            "first_report" to true, "ram_tier" to "8_16", "storage_free" to error(b)["storage_free"], "host_role" to "api", "fallback" to false), error(b))
+            "first_report" to true, "ram_tier" to "8_16", "storage_free" to error(b)["storage_free"], "host_role" to "api", "fallback" to false,
+            "chain" to listOf(mapOf("stage" to "config", "host_role" to "api", "host" to "standby", "http_status" to 503.0, "reason" to "http",
+                "error_code" to "server_error"))), error(b))
         assertTrue(c.cloud.errors.queued().isEmpty())
         assertEquals(2, c.cloud.errorsSent)
     }

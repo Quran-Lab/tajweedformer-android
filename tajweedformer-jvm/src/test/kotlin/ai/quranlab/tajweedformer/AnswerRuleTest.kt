@@ -310,7 +310,7 @@ class AnswerRuleTest : OpenChecked() {
     }
 
     @Test
-    fun aCompleteSetOfRangesThatFailsItsHashIsRemoved() {
+    fun aCompleteSetOfRangesThatFailsItsHashIsFetchedAgainAtOnce() {
         publish(large)
         val root = dir()
         val s = store(root)
@@ -318,39 +318,38 @@ class AnswerRuleTest : OpenChecked() {
         // two "complete" ranges that are not the file's bytes
         ranges(root, ByteArray(bytesOf(large).size) { 0x44 })
         server.requests.clear()
-        // contract 24.4 rule 6: a file whose hash differs is `checksum_mismatch` (until 4.0 `download_failed`)
-        assertEquals("a file whose stored ranges are not the file's passed", "checksum_mismatch", fails(s, e)?.code)
-        assertEquals("only the missing range was asked for: ${server.of(BIG)}", 1, server.of(BIG).size)
-        assertEquals("the set that failed its hash is still on the device", emptyList<String>(),
-            root.walk().filter { it.isFile && it.name.contains(".part") }.map { it.name }.toList())
-        server.requests.clear()
+        // the missing range, then (SDK 4.0.5, 38.6 `hash`: the kept ranges were not the file's) every range again from
+        // byte 0 in the same call, once; until 4.0.4 the call failed with checksum_mismatch and the next call did that
         val r = s.downloader.fetch(e)
         assertTrue(r.ok)
-        assertEquals("every range again", 3, server.of(BIG).size)
+        assertEquals("the missing range, then every range: ${server.of(BIG)}", 4, server.of(BIG).size)
         assertEquals(0L, r.resumedFrom)
         right(large, root)
     }
 
     @Test
-    fun storedRangesWithoutTheirValidatorAreReplacedOnlyByAWholeFile() {
+    fun storedRangesWithoutTheirValidatorGoOnWithTheRangeAlone() {
         publish(large)
         val root = dir()
         val s = store(root)
         val e = entry(s)
         val kept = ranges(root, bytesOf(large), validator = false)
         val before = kept.map { it.readBytes() }
-        // no range can be asked for under a validator that is not there: the whole file is asked for, and while that
-        // fails, the ranges stay
+        // SDK 4.0.5 (38.11 item 3, vector relaunch `ranges_401`): the missing range is asked for with the Range alone
+        // (until 4.0.4 the whole file), and while that fails, the ranges stay
+        val missing = "bytes=${2 * R}-${e.size - 1}"
         server.plan = { p, _, _ -> if (p == BIG) Do.Status(204) else Do.Serve }
         server.requests.clear()
         assertEquals("download_failed", fails(s, e)?.code)
-        assertEquals("the first request and five more, each for the whole file: ${server.of(BIG)}", List<String?>(6) { null }, server.of(BIG).map { it.range })
+        assertEquals("the first request and five more, each for the missing range: ${server.of(BIG)}", List<String?>(6) { missing }, server.of(BIG).map { it.range })
+        assertEquals(List<String?>(6) { null }, server.of(BIG).map { it.ifRange })
         for ((i, f) in kept.withIndex()) assertArrayEquals("${f.name} was changed or removed", before[i], f.takeIf { it.isFile }?.readBytes())
         server.plan = { _, _, _ -> Do.Serve }
         server.requests.clear()
         val r = s.downloader.fetch(e)
         assertTrue(r.ok)
-        assertEquals("the whole file in one answer", listOf(200), server.of(BIG).map { it.status })
+        assertEquals("the missing range in one answer", listOf(206), server.of(BIG).map { it.status })
+        assertEquals(listOf<String?>(missing), server.of(BIG).map { it.range })
         assertEquals("nothing is left beside the file", emptyList<String>(), root.walk().filter { it.isFile && it.name.contains(".part") }.map { it.name }.toList())
         right(large, root)
     }

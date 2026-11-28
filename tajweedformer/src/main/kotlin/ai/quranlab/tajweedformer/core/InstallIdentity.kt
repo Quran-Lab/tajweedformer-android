@@ -59,6 +59,10 @@ internal interface InstallIdentity {
     /** A new agreement key made for [challenge]; it is not the install's until [commit]. */
     fun prepare(challenge: String): AgreementKey
 
+    /** SDK 4.0.5: the key [prepare] made under [alias] and not yet committed or discarded,
+     *  with its chain, read back (a try of the same attestation sends it again); null when the store has none. */
+    fun prepared(alias: String): AgreementKey? = null
+
     /** The attest with [k] was accepted: [k] is the install's key from now on, the old one is deleted. */
     fun commit(k: AgreementKey)
 
@@ -183,6 +187,13 @@ internal class SoftwareIdentity(private val dir: File, private val rsaAgreement:
         keys[alias] = linkedMapOf("spki" to b64(p.public.encoded), "pkcs8" to b64(p.private.encoded), "rsa" to rsaAgreement)
         save()
         AgreementKey(alias, p.public.encoded, rsaAgreement)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    override fun prepared(alias: String): AgreementKey? = synchronized(lock) {
+        if (!alias.startsWith("agree.")) return null
+        val k = keys[alias] as? Map<String, Any?> ?: return null
+        AgreementKey(alias, unb64(k["spki"]), k["rsa"] == true)
     }
 
     override fun commit(k: AgreementKey) = synchronized(lock) {

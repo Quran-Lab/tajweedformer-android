@@ -33,7 +33,8 @@
   "day_stop": {
    "min": 60,
    "max": 3600
-  }
+  },
+  "stale_list": 60
  },
  "served": {
   "api": [
@@ -61,8 +62,23 @@
  },
  "pass_reasons": [
   "key_revoked",
-  "app_blocked"
+  "app_blocked",
+  "install_blocked"
  ],
+ "pass_status": {
+  "key_revoked": 401,
+  "app_blocked": 403,
+  "install_blocked": 403
+ },
+ "origin_check_pass": [
+  "key_revoked"
+ ],
+ "block_list_fresh_s": 150,
+ "primary_healthy_s": 120,
+ "lease_cap_per_key_hour": {
+  "primary_up": 132,
+  "outage": 450000
+ },
  "states": [
   "serving",
   "degraded",
@@ -74,10 +90,11 @@
   "paused": "paused by its operator",
   "waiting_for_secrets": "started without its secrets, until they are given to it",
   "address_bytes_spent": "serving, with the requests' address past its bytes for this hour",
-  "day_bytes_spent": "serving, with its model bytes for this UTC day spent"
+  "day_bytes_spent": "serving, with its model bytes for this UTC day spent",
+  "key_leases_spent": "serving, with the request's key past its leases for this hour"
  },
  "stand_in": "what the standby under replay holds: every web_frame host as a frame origin, flags.web4 and flags.protected_model on, no key named qlk_v1_standby-vector-unknown_AAAAAAAAAAAAAAAAAAAAAA, no build 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a, no hosted build 000000000000",
- "passes_are": "route (config, register, challenge, attest, model-key, origin-check, file, engine), upstream: the answer {status, json?} of the API or CDN code the standby runs, and what the standby sends: pass (that answer unchanged, with x-qlab-standby added) or unavailable (503, error service_unavailable, Retry-After). Replayed with that code stubbed",
+ "passes_are": "route (config, register, challenge, attest, model-key, origin-check, file, engine), upstream: the answer {status, json?} of the API or CDN code the standby runs, and what the standby sends: pass (that answer unchanged, with x-qlab-standby added) or unavailable (503, error service_unavailable, Retry-After; retry_after, where given, is that header exactly). block_list_age_s: the age in seconds of the standby's copy of the block list (null: never read; absent: not read by the case). primary_ok_age_s: seconds since the standby's probe last found the primary's API healthy (null: not since it started); absent: no such probe within primary_healthy_s, as in an outage. On the lease route, a copy older than block_list_fresh_s (or none) with the primary healthy within primary_healthy_s is unavailable with retry_after, whatever the upstream answer. Replayed with that code stubbed",
  "passes": [
   {
    "name": "a config",
@@ -630,7 +647,7 @@
    "standby": "pass"
   },
   {
-   "name": "the origin check: a blocked app",
+   "name": "the origin check never gives app_blocked (qlab-api keys.js originCheck)",
    "route": "origin-check",
    "upstream": {
     "status": 200,
@@ -639,7 +656,7 @@
      "why": "app_blocked"
     }
    },
-   "standby": "pass"
+   "standby": "unavailable"
   },
   {
    "name": "the origin check: a key it does not hold",
@@ -686,6 +703,292 @@
      "error": "integrity_unavailable"
     }
    },
+   "standby": "pass"
+  },
+  {
+   "name": "a signed stop: a blocked install, block list read 60 s ago",
+   "route": "model-key",
+   "upstream": {
+    "status": 403,
+    "json": {
+     "error": "install_blocked",
+     "reason": "install_blocked",
+     "signed": "cXVyYW5sYWItcmVmdXNhbCAx.c2lnbmF0dXJl"
+    }
+   },
+   "block_list_age_s": 60,
+   "standby": "pass"
+  },
+  {
+   "name": "a blocked install, unsigned, block list read 150 s ago",
+   "route": "model-key",
+   "upstream": {
+    "status": 403,
+    "json": {
+     "error": "install_blocked",
+     "reason": "install_blocked"
+    }
+   },
+   "block_list_age_s": 150,
+   "standby": "pass"
+  },
+  {
+   "name": "a blocked install, block list read 151 s ago (an unblock may be newer)",
+   "route": "model-key",
+   "upstream": {
+    "status": 403,
+    "json": {
+     "error": "install_blocked",
+     "reason": "install_blocked",
+     "signed": "cXVyYW5sYWItcmVmdXNhbCAx.c2lnbmF0dXJl"
+    }
+   },
+   "block_list_age_s": 151,
+   "standby": "unavailable"
+  },
+  {
+   "name": "a blocked install, block list never read",
+   "route": "model-key",
+   "upstream": {
+    "status": 403,
+    "json": {
+     "error": "install_blocked",
+     "reason": "install_blocked",
+     "signed": "cXVyYW5sYWItcmVmdXNhbCAx.c2lnbmF0dXJl"
+    }
+   },
+   "block_list_age_s": null,
+   "standby": "unavailable"
+  },
+  {
+   "name": "install_blocked under a status the API never gives it",
+   "route": "model-key",
+   "upstream": {
+    "status": 401,
+    "json": {
+     "error": "install_blocked",
+     "reason": "install_blocked"
+    }
+   },
+   "block_list_age_s": 60,
+   "standby": "unavailable"
+  },
+  {
+   "name": "install_blocked off the lease route",
+   "route": "config",
+   "upstream": {
+    "status": 403,
+    "json": {
+     "error": "install_blocked",
+     "reason": "install_blocked"
+    }
+   },
+   "block_list_age_s": 60,
+   "standby": "unavailable"
+  },
+  {
+   "name": "a 404 that carries install_blocked",
+   "route": "config",
+   "upstream": {
+    "status": 404,
+    "json": {
+     "error": "not_found",
+     "reason": "install_blocked"
+    }
+   },
+   "standby": "unavailable"
+  },
+  {
+   "name": "key_revoked under 403, a status the API never gives it",
+   "route": "model-key",
+   "upstream": {
+    "status": 403,
+    "json": {
+     "error": "app_blocked",
+     "reason": "key_revoked"
+    }
+   },
+   "standby": "unavailable"
+  },
+  {
+   "name": "a lease, block list 151 s old, the primary's API healthy 30 s ago: 503, Retry-After 60",
+   "route": "model-key",
+   "upstream": {
+    "status": 200,
+    "json": {
+     "v": 1
+    }
+   },
+   "block_list_age_s": 151,
+   "primary_ok_age_s": 30,
+   "standby": "unavailable",
+   "retry_after": 60
+  },
+  {
+   "name": "a lease, block list 151 s old, the primary healthy 120 s ago",
+   "route": "model-key",
+   "upstream": {
+    "status": 200,
+    "json": {
+     "v": 1
+    }
+   },
+   "block_list_age_s": 151,
+   "primary_ok_age_s": 120,
+   "standby": "unavailable",
+   "retry_after": 60
+  },
+  {
+   "name": "a lease, block list never read, the primary healthy 30 s ago",
+   "route": "model-key",
+   "upstream": {
+    "status": 200,
+    "json": {
+     "v": 1
+    }
+   },
+   "block_list_age_s": null,
+   "primary_ok_age_s": 30,
+   "standby": "unavailable",
+   "retry_after": 60
+  },
+  {
+   "name": "a lease, block list 151 s old, the primary not found healthy for 121 s (an outage): served from the last copy",
+   "route": "model-key",
+   "upstream": {
+    "status": 200,
+    "json": {
+     "v": 1
+    }
+   },
+   "block_list_age_s": 151,
+   "primary_ok_age_s": 121,
+   "standby": "pass"
+  },
+  {
+   "name": "a lease, block list 3600 s old, the primary not found healthy since the standby started (an outage): served",
+   "route": "model-key",
+   "upstream": {
+    "status": 200,
+    "json": {
+     "v": 1
+    }
+   },
+   "block_list_age_s": 3600,
+   "primary_ok_age_s": null,
+   "standby": "pass"
+  },
+  {
+   "name": "a lease, block list 150 s old (fresh), the primary healthy 30 s ago: served",
+   "route": "model-key",
+   "upstream": {
+    "status": 200,
+    "json": {
+     "v": 1
+    }
+   },
+   "block_list_age_s": 150,
+   "primary_ok_age_s": 30,
+   "standby": "pass"
+  },
+  {
+   "name": "a lease, block list 2 s old (sync v2), the primary healthy 30 s ago: served",
+   "route": "model-key",
+   "upstream": {
+    "status": 200,
+    "json": {
+     "v": 1
+    }
+   },
+   "block_list_age_s": 2,
+   "primary_ok_age_s": 30,
+   "standby": "pass"
+  },
+  {
+   "name": "a blocked install, block list 151 s old, the primary healthy: the same 503",
+   "route": "model-key",
+   "upstream": {
+    "status": 403,
+    "json": {
+     "error": "install_blocked",
+     "reason": "install_blocked",
+     "signed": "cXVyYW5sYWItcmVmdXNhbCAx.c2lnbmF0dXJl"
+    }
+   },
+   "block_list_age_s": 151,
+   "primary_ok_age_s": 30,
+   "standby": "unavailable",
+   "retry_after": 60
+  },
+  {
+   "name": "a revoked key, block list 151 s old, the primary healthy: any answer of the lease route is that 503",
+   "route": "model-key",
+   "upstream": {
+    "status": 401,
+    "json": {
+     "error": "key_revoked",
+     "reason": "key_revoked",
+     "signed": "cXVyYW5sYWItcmVmdXNhbCAx.c2lnbmF0dXJl"
+    }
+   },
+   "block_list_age_s": 151,
+   "primary_ok_age_s": 30,
+   "standby": "unavailable",
+   "retry_after": 60
+  },
+  {
+   "name": "a slow down, block list 151 s old, the primary healthy: that 503 too",
+   "route": "model-key",
+   "upstream": {
+    "status": 429,
+    "json": {
+     "error": "rate_limited"
+    }
+   },
+   "block_list_age_s": 151,
+   "primary_ok_age_s": 30,
+   "standby": "unavailable",
+   "retry_after": 60
+  },
+  {
+   "name": "a blocked install, block list 151 s old, in an outage: the standby's 503 (an unblock may be newer)",
+   "route": "model-key",
+   "upstream": {
+    "status": 403,
+    "json": {
+     "error": "install_blocked",
+     "reason": "install_blocked",
+     "signed": "cXVyYW5sYWItcmVmdXNhbCAx.c2lnbmF0dXJl"
+    }
+   },
+   "block_list_age_s": 151,
+   "primary_ok_age_s": 121,
+   "standby": "unavailable"
+  },
+  {
+   "name": "another route, block list 151 s old, the primary healthy: unchanged",
+   "route": "config",
+   "upstream": {
+    "status": 200,
+    "json": {
+     "v": 1
+    }
+   },
+   "block_list_age_s": 151,
+   "primary_ok_age_s": 30,
+   "standby": "pass"
+  },
+  {
+   "name": "the origin check, block list 151 s old, the primary healthy: unchanged",
+   "route": "origin-check",
+   "upstream": {
+    "status": 200,
+    "json": {
+     "allowed": true
+    }
+   },
+   "block_list_age_s": 151,
+   "primary_ok_age_s": 30,
    "standby": "pass"
   }
  ],
@@ -1809,6 +2112,30 @@
     }
    },
    "bucket": null
+  },
+  {
+   "group": "limits",
+   "name": "a lease for a key past its leases for this hour: the standby's 503, so the SDK goes to the next host",
+   "role": "api",
+   "method": "POST",
+   "path": "/v1/model-key",
+   "headers": {
+    "authorization": "Bearer qlt_v1.standby-vector",
+    "content-type": "application/json"
+   },
+   "mode": "key_leases_spent",
+   "expect": {
+    "status": 503,
+    "error": "service_unavailable",
+    "retry_after": {
+     "min": 1,
+     "max": 3600
+    },
+    "headers": {
+     "x-qlab-standby": "{id}",
+     "access-control-allow-origin": true
+    }
+   }
   }
  ],
  "turnstile_are": "siteverify's answer on a standby's lease route (its stub in a replay), its reading by 18.4.9 with every web_frame host, and what the standby does",

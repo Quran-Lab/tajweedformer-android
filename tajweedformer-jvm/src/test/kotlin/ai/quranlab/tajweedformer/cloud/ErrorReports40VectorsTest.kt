@@ -42,11 +42,12 @@ class ErrorReports40VectorsTest : ai.quranlab.tajweedformer.OpenChecked() {
 
     /** Every `codes` case (f209443: 61, the 12 after the 49 for the token and the lease; 1c971ab: 66, the grace's 3 and
      *  the 2 of 503 lease_unavailable; 564c144: 73, the 3 silent failovers of 28.7 and the 4 Core statuses at the model's
-     *  open of Gate C). */
+     *  open of Gate C; 3ca913b: 75, the lease's install_blocked stopped and refused; f9e74b9: 81, invalid_answer on attest
+     *  and lease, ATTEST_40 40.5; slow-connect-405 f2115e3: 87, connect_timeout of ENDPOINTS_40 28.12). */
     @Test
     fun everyCodeCase() {
         val cases = list("codes")
-        assertEquals(73, cases.size)
+        assertEquals(87, cases.size)
         for (c in cases) {
             val stage = c["stage"] as String
             val reason = c["reason"] as String
@@ -61,11 +62,13 @@ class ErrorReports40VectorsTest : ai.quranlab.tajweedformer.OpenChecked() {
      * error made as the SDK makes it ([ai.quranlab.tajweedformer.at] with the occurrence's cause, unfiltered, and
      * [ai.quranlab.tajweedformer.needing] with its `on_device`), read back through the public `errorCause`. A value
      * that fails 24.2's pattern is left out; a silent failure makes no error; the codes no report is made for carry none.
+     * SDK 4.0.5 (3ca913b, 24.14 item 2): 17, the lease refused for attestation with the build on the device and without;
+     * f9e74b9 (ATTEST_40 40.5): 19, a lease the Core refused on every host and a captive portal page for the token.
      */
     @Test
     fun everyCause() {
         val cases = list("causes")
-        assertEquals(15, cases.size)
+        assertEquals(19, cases.size)
         for (c in cases) {
             val code = ErrorRules.codeFor(c["stage"] as String, c["reason"] as String, int(c["http_status"]), c["on_device"] as String,
                 c["error_code"] as String?)
@@ -86,6 +89,44 @@ class ErrorReports40VectorsTest : ai.quranlab.tajweedformer.OpenChecked() {
         for (code in ErrorRules.CODES_NOT_REPORTED) assertNull(code, ai.quranlab.tajweedformer.TajweedError(code).errorCause)
     }
 
+    /**
+     * SDK 4.0.5 (24.14 item 1): every `words` case, a code, the answer's error and a platform to the message and fix the
+     * app's error carries. All 8 through the catalogue's lookup on the case's platform; then the cases whose words an
+     * Android app sees (its own platform's, and those of a reason with no fix per platform: the same everywhere) through
+     * the error the SDK makes of a refusal ([ai.quranlab.tajweedformer.TajweedError.ofServerCode], as the lease route's
+     * 403 makes it), the placeholders filled as the SDK fills them.
+     */
+    @Test
+    fun everyWordsCase() {
+        val cases = list("words")
+        assertEquals(8, cases.size)
+        val catalogue = (Json.parse(String(ai.quranlab.tajweedformer.ErrorCatalogue.bytes(), Charsets.UTF_8)) as Map<String, Any?>)["errors"]
+            as List<Map<String, Any?>>
+        fun platforms(code: String, reason: String?): Map<String, Any?>? = reason?.let { r ->
+            ((catalogue.single { it["code"] == code }["reasons"] as Map<String, Any?>)[r] as Map<String, Any?>)["platforms"] as Map<String, Any?>?
+        }
+        val app = "org.example.recite"
+        var android = 0
+        for (c in cases) {
+            val code = c["code"] as String
+            val error = c["error"] as String
+            val platform = c["platform"] as String
+            val reason = c["reason"] as String?
+            val params = mapOf("detail" to error, "origin" to app)
+            fun filled(t: String) = Regex("\\{([a-z_]+)\\}").replace(t) { m -> params[m.groupValues[1]] ?: "" }
+            assertEquals("${c["label"]}", reason, error.takeIf { it in ai.quranlab.tajweedformer.ErrorCatalogue.reasons(code) })
+            assertEquals("${c["label"]}", filled(c["message"] as String), ai.quranlab.tajweedformer.ErrorCatalogue.message(code, params))
+            assertEquals("${c["label"]}", filled(c["fix"] as String), ai.quranlab.tajweedformer.ErrorCatalogue.fix(code, params, platform))
+            if (platform != ai.quranlab.tajweedformer.ErrorCatalogue.PLATFORM && platforms(code, reason) != null) continue
+            val e = ai.quranlab.tajweedformer.TajweedError.ofServerCode(error, refused = true, appId = app)!!
+            assertEquals("${c["label"]}", code, e.code)
+            assertEquals("${c["label"]}", filled(c["message"] as String), e.message)
+            assertEquals("${c["label"]}", filled(c["fix"] as String), e.fix)
+            android++
+        }
+        assertEquals("the Android case, app_blocked (no fix per platform) and an error the catalogue does not list", 3, android)
+    }
+
     @Test
     fun everySignature() {
         for (s in list("signatures")) {
@@ -98,7 +139,7 @@ class ErrorReports40VectorsTest : ai.quranlab.tajweedformer.OpenChecked() {
     @Test
     fun everyTelemetryReason() {
         val cases = list("telemetry")
-        assertEquals(13, cases.size)
+        assertEquals(14, cases.size)
         for (t in cases) assertEquals("$t", t["failure_reason"], ErrorRules.telemetryReason(t["reason"] as String))
         // the names are the server's (qlab-api events2.js DOWNLOAD_FAILURES), in its order
         assertEquals(listOf("network", "http", "hash_mismatch", "signature", "storage", "other"), DownloadCounts.FAILURE_REASONS)
@@ -186,6 +227,37 @@ class ErrorReports40VectorsTest : ai.quranlab.tajweedformer.OpenChecked() {
         // never a message, frames or detail on kind error, and no value of an identifier, a path or a URL
         for (k in listOf("message", "frames", "detail")) assertTrue(k, k !in got)
         assertTrue(Json.write(got).let { !it.contains("://") && !it.contains("\\/") })
+    }
+
+    /**
+     * ENDPOINTS_40 28.12, ERRORS_40 24.2 and 24.3 (Android 4.0.5): an attest whose hosts never connected is reason
+     * `connect_timeout`, and the report names the kind of network beside the request's role; the accepted body of the
+     * vectors. A `network` without a role (a stage of no request) is never sent.
+     */
+    @Test
+    fun aConnectTimeoutReportNamesTheNetwork() {
+        val body = list("bodies").first { it["name"] == "Android: an attest whose hosts never connected, on cellular" }
+        assertEquals(true, body["accepted"])
+        val e = (body["body"] as Map<String, Any?>)["error"] as Map<String, Any?>
+        assertEquals("needs_connection", ErrorRules.codeFor("attest", "connect_timeout", null, "none", null))
+        val r = ErrorReporter(null)
+        assertTrue(r.occur("2026-11-28", "attest", "connect_timeout", "needs_connection", null, true,
+            linkedMapOf("host_role" to "api", "fallback" to true, "network" to "cellular")))
+        val got = r.body(r.queued().single(), AppIdentity("org.example.recite", "2.4.0"), DeviceProfile("phone", null, 15, "15", "2_4"), "4.0.5")
+        val gotError = got["error"] as Map<String, Any?>
+        for (k in listOf("stage", "reason", "host_role", "fallback", "network", "first_launch")) assertEquals(k, e[k], gotError[k])
+        // no role, no network; and a value not of the four is never sent
+        val r2 = ErrorReporter(null)
+        assertTrue(r2.occur("2026-11-28", "storage", "write", "storage_failed", null, false, linkedMapOf("network" to "wifi")))
+        assertNull((r2.body(r2.queued().single(), AppIdentity("org.example.recite", "2.4.0"), DeviceProfile("phone", null, 15, "15", "2_4"), "4.0.5")["error"] as Map<*, *>)["network"])
+        val r3 = ErrorReporter(null)
+        assertTrue(r3.occur("2026-11-28", "config", "connect_timeout", "needs_connection", null, false, linkedMapOf("host_role" to "api", "network" to "4g")))
+        assertNull((r3.body(r3.queued().single(), AppIdentity("org.example.recite", "2.4.0"), DeviceProfile("phone", null, 15, "15", "2_4"), "4.0.5")["error"] as Map<*, *>)["network"])
+        // the cause of a request with no answer at all: connect_timeout, timeout (a stall) or network
+        assertEquals("connect_timeout", ErrorRules.noAnswerReason(java.io.IOException("x", ConnectTimeout(30_000))))
+        assertEquals("timeout", ErrorRules.noAnswerReason(java.net.SocketTimeoutException("read timed out")))
+        assertEquals("network", ErrorRules.noAnswerReason(java.net.UnknownHostException("api.quranlab.ai")))
+        assertEquals("timeout", FailClass.noStatus(ConnectTimeout(5_000, java.net.SocketException("Socket closed")), false))
     }
 
     /**

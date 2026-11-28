@@ -48,6 +48,9 @@ public class TajweedClient internal constructor(
     /** Run the launch sequence (the signed config, a telemetry send point) on a background thread now; tests drive it. */
     autoLaunch: Boolean = true,
 ) : AutoCloseable {
+    /** SDK 4.0.5: the Client's creation, on the clock the start's resume is timed by. */
+    private val createdAt = System.nanoTime()
+
     /** The thread of [work] ([close] waits for it, except on it). */
     @Volatile private var workThread: Thread? = null
     private val work = Executors.newSingleThreadExecutor { r ->
@@ -72,9 +75,18 @@ public class TajweedClient internal constructor(
 
     internal val cloud: QuranLabCloud = start(key)
 
+    /**
+     * SDK 4.0.5: a Client the platform's background work made to continue a download (Android:
+     * `AndroidPlatform.restore`). The app's own Client takes its place: that one is closed (its download stops at its
+     * byte, the bytes are kept) and the new Client resumes the download at its start (38.5), so the app never meets
+     * `client_exists` for it.
+     */
+    @Volatile internal var byWork = false
+
     /** The one client of the process takes its place, or the constructor fails and leaves no trace. */
     private fun start(key: String): QuranLabCloud {
         if (QuranLabKey.parse(key) == null) throw RecognizerException.InvalidAppOption("key", "it is not a Quran Lab key (qlk_v1_...)")
+        CURRENT.get()?.takeIf { it.byWork && it !== this }?.let { w -> try { w.close() } catch (_: Exception) {} }
         if (!CURRENT.compareAndSet(null, this)) throw RecognizerException.ClientExists()
         try {
             platform.cloud.storage.mkdirs()
@@ -108,13 +120,28 @@ public class TajweedClient internal constructor(
         // and from now on every refusal that stops a model removes them
         if (removalOwed.exists() || (cloud.refusals.current != null && hasModelFiles())) removeModelsForStop()
         cloud.refusals.onStop = { removeModelsForStop() }
-        // section 33.3: a download an earlier SDK left owed goes on on any network
-        oweAgain()
+        // 34.9.1 `offline` (SDK 4.0.5): a request that fails while the device has no network is in no host's other class
+        cloud.endpoints.offline = { try { platform.network.connection() == "none" } catch (_: Exception) { false } }
+        cloud.api.offline = cloud.endpoints.offline
+        // 24.2 `network`: the kind of network in a request's error report; `unknown` sends none
+        cloud.networkKind = {
+            when (val c = platform.network.connection()) {
+                "none" -> "none"
+                "unknown" -> null
+                else -> c.let { when (platform.network.type()) { "wifi" -> "wifi"; "cellular" -> "cellular"; else -> "other" } }
+            }
+        }
+        // section 33.3: a download an earlier SDK left owed goes on on any network. SDK 4.0.5: while
+        // something is owed the work is there, also after a run that gave up (a refusal that did not stop the model):
+        // asked for again at each start, kept when it is queued or runs
+        if (!oweAgain() && owedFile.isFile) try { platform.downloads?.owe() } catch (_: Exception) {}
         platform.lifecycle?.let { undo += it(this) }
         // without a lifecycle of its own (the desktop JVM), or made while the app is already in the foreground (Android:
         // a client made after the first activity started, as a Flutter app makes it), the making of the client is the
         // app's opening: a launch counted and the day's registration (Stage B, the Flutter port: such a client counted
         // neither until the app went to the background and came back)
+        // plan A2 (SDK 4.0.5): the API connection opens while the Client starts
+        if (autoLaunch) cloud.preconnect()
         if (autoLaunch) work.execute {
             try { cloud.launch(heldRevision(), foreground = platform.lifecycle == null || platform.inForegroundAtStart) } catch (_: Exception) {}
         }
@@ -162,13 +189,31 @@ public class TajweedClient internal constructor(
      */
     @JvmOverloads
     public suspend fun model(version: String? = null): TajweedModel = tracked {
+        // SDK 4.0.5: the process's first ask for a model, timed to a model ready to take (open and warm)
+        val ask = ai.quranlab.tajweedformer.cloud.ReadyClock.begin()
+        try {
+            modelOpened(version).also { readyEnded(ask, true) }
+        } catch (x: Throwable) {
+            readyEnded(ask, false)
+            throw x
+        }
+    }
+
+    /** 37.5: the first ask of the process ended (it began at [ask], null when it was not the first): ready or not. */
+    private fun readyEnded(ask: Double?, ready: Boolean) {
+        if (ask == null) return
+        val s = ai.quranlab.tajweedformer.cloud.ReadyClock.now() - ask
+        try { cloud.telemetry.ready(first = cloud.sharing.firstLaunch, seconds = if (ready) s else null) } catch (_: Exception) {}
+    }
+
+    private suspend fun modelOpened(version: String?): TajweedModel {
         checkOpen()
         checkVersion(version)
-        modelLock.withLock {
+        return modelLock.withLock {
             // a call that waited for another one while the Client was closed
             checkOpen()
             // while a refusal holds no Model is given, also not the open one (which runs on until the app closes it)
-            model?.let { m -> if (cloud.refusals.current == null && (version == null || m.version == version || version == modelPin)) return m }
+            model?.let { m -> if (cloud.refusals.current == null && (version == null || m.version == version || version == modelPin)) return@withLock m }
             // the Core opens one model at a time and installs nothing while one is open: the open Model goes first
             model?.close()
             model = null
@@ -211,20 +256,36 @@ public class TajweedClient internal constructor(
      */
     @JvmOverloads
     public suspend fun prefetch(onProgress: ((done: Long, total: Long) -> Unit)? = null): Unit = tracked {
-        checkOpen()
-        modelLock.withLock {
+        // SDK 4.0.5: when it is the process's first ask, timed to the model on the device and verified
+        val ask = ai.quranlab.tajweedformer.cloud.ReadyClock.begin()
+        // 38.5 item 7: a resumed download running now is this call's: its progress is reported while the call waits
+        val joined = onProgress?.also { resumeListeners += it }
+        try {
             checkOpen()
-            withContext(Dispatchers.IO) {
-                runInterruptible {
-                    val target = target(cloud.modelVersion, refresh = true)
-                    val store = store(target)
-                    admit(store, target)
-                    download(store, target, onProgress)
-                    Unit
+            modelLock.withLock {
+                joined?.let { resumeListeners -= it }
+                checkOpen()
+                withContext(Dispatchers.IO) {
+                    runInterruptible {
+                        val target = target(cloud.modelVersion, refresh = true)
+                        val store = store(target)
+                        admit(store, target)
+                        download(store, target, onProgress)
+                        Unit
+                    }
                 }
             }
+            readyEnded(ask, true)
+        } catch (x: Throwable) {
+            readyEnded(ask, false)
+            throw x
+        } finally {
+            joined?.let { resumeListeners -= it }
         }
     }
+
+    /** 38.5 item 7: the progress of a resumed download ([continueDownload]) goes to the app's calls that wait for it. */
+    private val resumeListeners = java.util.concurrent.CopyOnWriteArrayList<(Long, Long) -> Unit>()
 
     /**
      * What the SDK holds on disk: `models`, a list with one entry per model build on the device (`version`, `build`,
@@ -475,7 +536,24 @@ public class TajweedClient internal constructor(
             },
             onGrace = { cause -> try { cloud.silent(cause) } catch (_: Exception) {} },
             bootId = platform.bootId, clock = platform.cloud.clock, hostClock = platform.coreClock, platformSignals = platform.coreSignals,
+            // SDK 4.0.5: an install certificate is taken only signed by a key the SDK pins; 40.2 item 3:
+            // the platform's word that there is no network
+            certKeys = platform.trustedKeys,
+            offline = { try { platform.network.connection() == "none" } catch (_: Exception) { false } },
+            // 40.2 item 1: the signed config's `attest: "required"` (in force with its config): attest before the lease
+            attestRequired = { cloud.currentConfig?.attestRequired == true },
         )
+    }
+
+    init {
+        // SDK 4.0.5: the background try of an attestation owed (its timer while the
+        // process runs, read back from the last process) and the renewal, on the Client's own thread; and the network
+        // coming back (the platform's callback) as a try
+        leases?.let { l ->
+            l.onDue = { network -> if (!closed) try { work.execute { backgroundLease(network) } } catch (_: java.util.concurrent.RejectedExecutionException) {} }
+            undo += platform.network.watch { l.networkBack() }
+            l.schedule()
+        }
     }
 
     /** SDK 4.0 (SPEC 17.1, 17.6): which ayahs each finished take recited, counted once through the Core's journal. */
@@ -564,6 +642,7 @@ public class TajweedClient internal constructor(
         "expired" -> "the signed config has expired"
         "parse" -> "the signed config cannot be read"
         "timeout" -> "the server did not answer in time"
+        "connect_timeout" -> "no server could be reached in time"
         else -> c.httpStatus?.let { "the server answered $it" } ?: "the server's answer failed"
     }
 
@@ -587,7 +666,28 @@ public class TajweedClient internal constructor(
     private fun store(t: Target): ModelStore =
         ModelStore(dir(t), leases?.record?.takeIf { it.build == t.build }?.base ?: "", modelHttp, ModelRequestHeaders(cloud),
             ManifestVerifier(platform.trustedKeys), expectBuild = t.build, expectVersion = t.version, ranges = platform.modelRanges, retry = platform.modelRetry,
-            endpoints = cloud.endpoints, verdicts = manifestVerdicts)
+            endpoints = cloud.endpoints, verdicts = manifestVerdicts, split = { splitPlan() }, ended = { failed -> cloud.downloadEnded(failed) })
+
+    /**
+     * SDK 4.0.5: what a CPU-set download is told at its start: the config in force's
+     * `flags.download_split` (absent: share 0, counted only), the share's draw for today, the connection type, and where
+     * the decide's counts (the telemetry, which counts nothing while it is off, 22.2; the switch still acts), the bytes a
+     * cut discarded and P go.
+     */
+    private fun splitPlan(): SplitPlan {
+        val flag = cloud.currentConfig?.flags?.downloadSplit ?: DownloadSplit.OFF
+        val shareOn = flag.inShare(SplitSeed.read(platform.cloud.storage), SplitSeed.day(System.currentTimeMillis()))
+        val e = cloud.endpoints
+        return SplitPlan(shareOn, flag.noHelper, try { platform.network.type() } catch (_: Exception) { "other" },
+            count = { field, host, n -> e.meter?.split(host, field, n) },
+            wasted = { host, bytes -> e.meter?.wasted(host, bytes) },
+            settle = { host -> e.settled(e.models, host, false) },
+            arm = { acted, failed ->
+                // 35.9 `arms`: on the host that is P when the download ends
+                val p = e.models.order(e.now()).first.firstOrNull()
+                if (p != null) e.meter?.arm(p, acted, failed)
+            })
+    }
 
     /**
      * The manifest check's verdicts, remembered for the exact bytes that passed (4.0.1, [ManifestVerdicts]): sealed by
@@ -618,11 +718,12 @@ public class TajweedClient internal constructor(
      * comes from the lease answer's folder (the device's copy when it has one, verified again) and must carry that key
      * id. A build already on the device that the config no longer describes (offline) takes them from its manifest.
      */
-    private fun leaseTarget(store: ModelStore, t: Target): LeaseTarget {
+    private fun leaseTarget(store: ModelStore, t: Target, kept: Boolean = false): LeaseTarget {
         val local = if (File(store.root, ModelManifest.FILE_NAME).isFile) try { store.manifest() } catch (_: Exception) { null } else null
         val keyId = t.keyId ?: local?.encryption?.keyId ?: throw RecognizerException.ModelUnavailable()
         val version = t.version ?: local?.version ?: throw RecognizerException.ModelUnavailable()
-        return LeaseTarget(t.modelId, version, t.build, keyId) { base -> store.manifestFor(base, keyId) }
+        // [kept]: a lease asked beside a resume (38.5): the device's manifest, the files' folder left to the answer's reading
+        return LeaseTarget(t.modelId, version, t.build, keyId) { base -> if (kept) store.manifestKept(keyId) else store.manifestFor(base, keyId) }
     }
 
     /**
@@ -638,12 +739,30 @@ public class TajweedClient internal constructor(
             throw f.error.needing(onDevice(store))
         }
         l.record?.takeIf { it.build == t.build }?.base?.let { store.filesBase = it }
+        // 40.2 item 4: a model open is a background try of an attestation owed whose time has passed
+        l.kick()
     }
 
-    /** A lease refresh that is due (18.4.7: at the first app start or model open after `refresh_after`), in the background. */
-    private fun refreshLease() {
+    /** A lease refresh that is due (18.4.7: at the first app start or model open after `refresh_after`), in the background;
+     *  SDK 4.0.5 (40.2 item 4): an attestation owed and due first. */
+    private fun refreshLease() = backgroundLease(false)
+
+    /**
+     * SDK 4.0.5: the background's lease work, on the Client's thread. An attestation owed
+     * whose try is due (its time passed, or [network]: the network came back, never inside a judged hold) is made, and the
+     * lease of the build the install uses is asked at once after it; else a renewal that is due runs.
+     */
+    private fun backgroundLease(network: Boolean) {
         val l = leases ?: return
         try {
+            if (l.attestDue(network)) {
+                val t = current()
+                val store = t?.let { store(it) }
+                l.backgroundTry(if (t != null && store != null) leaseTarget(store, t) else null, store?.let { ProtectedBuild.roots(it.root) }, network) { f ->
+                    leaseFailedSilently(f.error)
+                }
+                return
+            }
             if (!l.refreshDue()) return
             val t = current() ?: return
             val store = store(t)
@@ -742,29 +861,41 @@ public class TajweedClient internal constructor(
      * A download that starts is owed to the app until it is complete (SDK 3.1.3): the platform's background job
      * ([BackgroundDownloads], on any network) continues it when the app leaves or its process ends.
      * What fails for good (a refusal, the daily limit, the storage) is not owed any more. [background]: the call is that
-     * continuation ([continueDownload]).
+     * continuation ([continueDownload]), carried [by] the platform's work or the Client's start (38.8).
      */
     private fun download(store: ModelStore, t: Target, onProgress: ((Long, Long) -> Unit)?,
-                         background: Boolean = false, install: Boolean = model == null): ModelFolder {
-        lease(store, t)
+                         background: Boolean = false, install: Boolean = model == null, by: String = DownloadCarrier.CALL,
+                         cancel: Cancellation = backgroundCancel, context: String? = null): ModelFolder {
+        // SDK 4.0.5: the resume of an owed download whose folder no lease in force names asks the
+        // lease beside its first request, from the folder the owed record keeps; nothing is installed before the answer
+        val beside = if (background && context == null) leaseBeside(store, t) else null
+        if (beside == null) lease(store, t)
         val m = manifest(store, t)
         val b = protectedBuild(store, m)
-        val ctx = firstContext(m)
+        // [context]: another context's files (38.3 kind `context`), resumed; else the context the app opens first
+        val ctx = context?.takeIf { it in m.contexts } ?: firstContext(m)
+        val kind = if (context == null) OwedDownload.FIRST_INSTALL else OwedDownload.CONTEXT
         val missing = store.missingCpu(ctx, b)
+        // 38.8: an owed record already there (an earlier call or process left the download unfinished), read before this
+        // call writes its own
+        val owed = background || owedFile.isFile
         if (missing.isNotEmpty()) {
             val need = missing.sumOf { it.size + it.localSize }
             val free = platform.freeSpace?.invoke(store.root)
             if (free != null && free < need) throw RecognizerException.StorageFull(need, free).at("storage", "quota")
-            if (!background) owe()
+            if (!background) owe(OwedDownload(kind, t.build, t.modelId, ctx, OwedDownload.APP, store.filesBase.ifEmpty { null }, confirmed = true))
         }
+        val carrier = carrierOf(by, owed)
         var got = false
+        val progress: (ProfileProgress) -> Unit = { p ->
+            got = true
+            try { onProgress?.invoke(p.bytes, p.total) } catch (_: Exception) {}
+        }
         val folder = try {
             // every download of this Client ends when the Client is closed (SPEC 16.3): the call then fails with
             // `download_failed`, and what it had stored stays for the next Client
-            store.ensureCpu(b, ctx, backgroundCancel, { p ->
-                got = true
-                try { onProgress?.invoke(p.bytes, p.total) } catch (_: Exception) {}
-            }, install = install)
+            if (beside == null) store.ensureCpu(b, ctx, cancel, progress, install = install, carrier = carrier)
+            else besideFetch(store, t, b, ctx, ModelProfile.cpu(m, ctx), beside, progress, install, carrier, cancel)
         } catch (e: TajweedError) {
             // the system refused the network; nothing came at all: there is no connection; something came and then
             // stopped: a download that resumes
@@ -773,10 +904,13 @@ public class TajweedClient internal constructor(
                 else -> specific(e, if (got || missing.size < ModelProfile.cpu(m, ctx).size || anyFileOf(store)) "partial" else "none",
                     missing.sumOf { it.size + it.localSize })
             }
-            if (!retryable(x)) settle(job = !background)
+            // SDK 4.0.5: a failure keeps the owed record (only the download's end ready, removeModels and a
+            // refusal that stops the model remove it); the background job stops for a failure that cannot go on by
+            // itself, and the next start tries again
+            if (!retryable(x) && !background) try { platform.downloads?.settled() } catch (_: Exception) {}
             throw x
         }
-        if (missing.isNotEmpty() || owedFile.exists()) settle(job = !background)
+        if (missing.isNotEmpty() || owedFile.exists()) settle(kind, if (kind == OwedDownload.CONTEXT) ctx else null, job = !background)
         modelsDir.mkdirs()
         try { currentFile.writeText(Json.write(Target(t.modelId, t.repo, m.build, m.version, t.folder, m.encryption?.keyId).json())) } catch (_: Exception) {}
         return folder
@@ -794,16 +928,141 @@ public class TajweedClient internal constructor(
      */
     private val owedFile: File get() = File(modelsDir, "download.json")
 
-    private fun owe() {
+    private fun owe(d: OwedDownload) {
         val bg = platform.downloads ?: return
         try {
-            modelsDir.mkdirs()
-            owedFile.writeText(Json.write(linkedMapOf("version" to cloud.modelVersion)))
+            synchronized(owedLock) {
+                val r = OwedRecord.read(owedFile)
+                // the app's version pin is the CPU set's; another kind keeps the record's
+                val version = if (d.kind == OwedDownload.FIRST_INSTALL || r == null) cloud.modelVersion else r.version
+                OwedRecord.write(owedFile, OwedRecord(version, r?.downloads ?: emptyList()).with(d))
+            }
         } catch (_: Exception) {
             return
         }
         try { bg.owe() } catch (_: Exception) {}
     }
+
+    /** The owed record's entry of [kind] written again with [change] (38.6: its folder confirmed or moved). */
+    private fun reowe(kind: String, change: (OwedDownload) -> OwedDownload) = synchronized(owedLock) {
+        try {
+            val r = OwedRecord.read(owedFile) ?: return@synchronized
+            val d = r.downloads.firstOrNull { it.kind == kind } ?: return@synchronized
+            OwedRecord.write(owedFile, r.with(change(d)))
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * SDK 4.0.5: a lease asked beside a resume, on a thread of its own: started when the owed
+     * download of the CPU set is of [t]'s build, its manifest is on the device, a lease answer named its folder (the
+     * owed record's, else the lease record's for the build) and no lease in force names it. The files then come from
+     * that folder at once. Null: the lease is asked first, as for any call.
+     */
+    private fun leaseBeside(store: ModelStore, t: Target): BesideLease? {
+        val l = leases ?: return null
+        if (!CoreLibrary.available) return null
+        val d = OwedRecord.read(owedFile)?.cpu() ?: return null
+        if (d.build != null && d.build != t.build) return null
+        if (!File(store.root, ModelManifest.FILE_NAME).isFile) return null
+        if (l.inForce(t.build)) return null
+        // a folder the lease record keeps for the build was named by an answer; the owed record says whether its own was
+        val folder = d.folder ?: l.record?.takeIf { it.build == t.build }?.base ?: return null
+        val target = try { leaseTarget(store, t, kept = true) } catch (_: Exception) { return null }
+        store.filesBase = folder
+        val beside = BesideLease(folder, d.folder == null || d.confirmed)
+        Thread({
+            try {
+                l.ensure(target, ProtectedBuild.roots(store.root))
+            } catch (f: LeaseFailure) {
+                beside.failure = f
+            } catch (x: Exception) {
+                beside.failure = LeaseFailure("other", RecognizerException.DownloadFailed("lease", x.message ?: x.javaClass.simpleName))
+            } finally {
+                beside.done.countDown()
+            }
+        }, "tajweedformer-lease-beside").apply { isDaemon = true }.start()
+        return beside
+    }
+
+    /** A lease asked beside a resume ([leaseBeside]): the folder the files came from, and how the attempt ended. */
+    private class BesideLease(val folder: String, val confirmed: Boolean) {
+        val done = java.util.concurrent.CountDownLatch(1)
+        @Volatile var failure: LeaseFailure? = null
+        /** How the answer reads (38.6), once [leaseAnswered] read it. */
+        @Volatile var answer: KeptBytes.LeaseAnswer? = null
+    }
+
+    /**
+     * SDK 4.0.5: the answer of a lease asked beside a resume, read once the transfer ended (failed or
+     * not), and what it does to the bytes kept from [beside]'s folder ([KeptBytes.onLease]): confirmed, kept, or dropped
+     * (their files then start over from the answer's folder, `restarted.other`). The owed record says which folder an
+     * answer named. From then on the files come from the answer's folder. A lease that could not be had is the error
+     * after that (as [lease] gives it), with the owed record kept: an answer that never came keeps every byte.
+     */
+    private fun leaseAnswered(store: ModelStore, t: Target, b: ProtectedBuild, files: List<ModelManifest.FileEntry>, beside: BesideLease,
+                              cancel: Cancellation = backgroundCancel) {
+        // the Client's close ends the wait: no answer for this resume
+        while (!beside.done.await(100, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            if (cancel.isCancelled) {
+                beside.answer = KeptBytes.LeaseAnswer.UNREACHABLE
+                throw RecognizerException.DownloadFailed("lease", "the client was closed").at("lease", "cancelled")
+            }
+        }
+        val f = beside.failure
+        val base = leases?.record?.takeIf { it.build == t.build }?.base
+        val answer = when {
+            f == null && base == null -> KeptBytes.LeaseAnswer.NO_FOLDER
+            f == null && sameFolder(base!!, beside.folder) -> KeptBytes.LeaseAnswer.SAME_FOLDER
+            f == null -> KeptBytes.LeaseAnswer.OTHER_FOLDER
+            f.stopped -> KeptBytes.LeaseAnswer.STOP
+            f.refused -> KeptBytes.LeaseAnswer.REFUSED
+            else -> KeptBytes.LeaseAnswer.UNREACHABLE
+        }
+        beside.answer = answer
+        val acts = KeptBytes.onLease(beside.confirmed, answer)
+        if (KeptBytes.DROP_UNCONFIRMED in acts) {
+            val dropped = files.filter { !b.installed(it) }.count { store.downloader.drop(it) }
+            if (KeptBytes.REFETCH_FROM_ANSWER in acts) store.restartedAhead(Restart.OTHER, dropped)
+        }
+        when {
+            KeptBytes.CONFIRM in acts -> reowe(OwedDownload.FIRST_INSTALL) { it.copy(folder = beside.folder, confirmed = true) }
+            // the answer's folder is where the files come from now; an answer named it
+            answer == KeptBytes.LeaseAnswer.OTHER_FOLDER -> reowe(OwedDownload.FIRST_INSTALL) { it.copy(folder = base, confirmed = true) }
+            // dropped with no folder named: the next resume asks the lease first
+            KeptBytes.DROP_UNCONFIRMED in acts -> reowe(OwedDownload.FIRST_INSTALL) { it.copy(folder = null, confirmed = true) }
+        }
+        if (f != null) throw f.error.needing(onDevice(store))
+        store.filesBase = base ?: ""
+    }
+
+    /**
+     * SDK 4.0.5: the files of a resume fetched beside its lease ([leaseBeside]) and nothing installed;
+     * then the answer ([leaseAnswered]); then what the files still lack, from the answer's folder, and the Core's
+     * installs. A transfer that failed goes on at once only when the answer named another folder (the files come from
+     * it now); else its failure is the call's, after the answer was read, and the lease's error comes first unless the
+     * answer never came.
+     */
+    private fun besideFetch(store: ModelStore, t: Target, b: ProtectedBuild, ctx: String, files: List<ModelManifest.FileEntry>,
+                            beside: BesideLease, progress: (ProfileProgress) -> Unit, install: Boolean, carrier: DownloadCarrier,
+                            cancel: Cancellation): ModelFolder {
+        var failed: TajweedError? = null
+        try {
+            store.fetchCpu(b, ctx, cancel, progress, carrier = carrier)
+        } catch (e: TajweedError) {
+            failed = e
+        }
+        try {
+            leaseAnswered(store, t, b, files, beside, cancel)
+        } catch (f: TajweedError) {
+            throw if (beside.answer == KeptBytes.LeaseAnswer.UNREACHABLE && failed != null) failed else f
+        }
+        if (failed != null && beside.answer != KeptBytes.LeaseAnswer.OTHER_FOLDER) throw failed
+        return store.ensureCpu(b, ctx, cancel, progress, install = install, carrier = carrier)
+    }
+
+    /** Two folders of a build are the same one (the trailing `/` aside). */
+    private fun sameFolder(a: String, b: String): Boolean = a.trimEnd('/') == b.trimEnd('/')
 
     /**
      * Section 33.3, at the Client's start: a download 4.0.1 left owed (its file names `unmetered_only`) is given to the
@@ -813,17 +1072,31 @@ public class TajweedClient internal constructor(
      * network, and asking for it again at every start (the job's own process makes a Client too) would replace the
      * running job and reset its backoff.
      */
-    private fun oweAgain() {
-        val bg = platform.downloads ?: return
-        if (!owedFile.isFile) return
+    private fun oweAgain(): Boolean {
+        val bg = platform.downloads ?: return false
+        if (!owedFile.isFile) return false
         try {
-            val o = Json.parse(owedFile.readText()) as? Map<*, *> ?: return
-            if (!o.containsKey("unmetered_only")) return
-            owedFile.writeText(Json.write(linkedMapOf("version" to o["version"] as? String)))
+            val o = Json.parse(owedFile.readText()) as? Map<*, *> ?: return false
+            if (!o.containsKey("unmetered_only")) return false
+            OwedRecord.write(owedFile, OwedRecord.read(owedFile) ?: return false)
         } catch (_: Exception) {
-            return
+            return false
         }
-        try { bg.owe() } catch (_: Exception) {}
+        try { bg.oweReplacing() } catch (_: Exception) {}
+        return true
+    }
+
+    /**
+     * SDK 4.0.5: who carries a download of the CPU set. [by] is the caller's: `system` for the platform's
+     * work ([continueDownload] as the worker calls it), `start` for the Client's start resume, `call` for the app's calls.
+     * The start's resume of a Client the work made (Android: `AndroidPlatform.restore`, a process the system started for
+     * the work) is the work's: `system`, and not timed. Read when the files are about to be fetched, after the lease and the
+     * manifest, by when [byWork] is set. `handed`: the work carries it while the app is not in the foreground.
+     */
+    private fun carrierOf(by: String, owed: Boolean): DownloadCarrier {
+        val who = if (by == DownloadCarrier.START && byWork) DownloadCarrier.SYSTEM else by
+        return DownloadCarrier(who, owed, handed = who == DownloadCarrier.SYSTEM && !cloud.inForeground,
+            since = if (who == DownloadCarrier.START) createdAt else null)
     }
 
     /** Nothing is owed; with [job] the platform's job is called off too (the continuation itself leaves its own). */
@@ -831,6 +1104,21 @@ public class TajweedClient internal constructor(
         try { owedFile.delete() } catch (_: Exception) {}
         if (job) try { platform.downloads?.settled() } catch (_: Exception) {}
     }
+
+    /**
+     * SDK 4.0.5: the download of [kind] (of [context], for a context or an accelerator build) ended ready,
+     * or is not owed any more: its entry goes. With none left, nothing is owed ([settle]): the record goes, and with [job]
+     * the platform's work is called off. Another download still owed keeps the work.
+     */
+    private fun settle(kind: String, context: String?, job: Boolean) = synchronized(owedLock) {
+        val r = try { OwedRecord.read(owedFile) } catch (_: Exception) { null }
+        val left = r?.downloads?.filterNot { it.kind == kind && (context == null || it.context == null || it.context == context) } ?: emptyList()
+        if (r == null || left.isEmpty()) settle(job)
+        else try { OwedRecord.write(owedFile, OwedRecord(r.version, left)) } catch (_: Exception) {}
+    }
+
+    /** The owed record is read and written whole by one thread at a time. */
+    private val owedLock = Any()
 
     /** Whether a download that failed this way may go on later by itself: the network, a failure of the server (5xx,
      *  after the call's own resumes), or the call was ended. */
@@ -843,39 +1131,135 @@ public class TajweedClient internal constructor(
      * of the app that is downloading, then downloads what is still missing of the build the config names (the same
      * pin), under the same rules as `prefetch`: the install record, a refusal, the key and the token, on any network
      * (an `unmetered_only` a 4.0.1 file still names is read as absent, 33.3). Not an app's call: `diagnose().lastError`
-     * does not change.
+     * does not change. [by]: who carries it (38.8): the platform's work (`system`, the default) or the Client's start
+     * resume (`start`).
+     *
+     * SDK 4.0.5: [stop] is the system's stop of the work's run (Android: the 10 minutes, its quotas, a
+     * network that went): it ends this run only, at once, also while it waits for the app's download. What arrived is on
+     * the device (the next run asks from its last byte), the owed record stays, and the run is [Continued.RETRY]. An
+     * app's call that joined the download goes on with its own.
      */
-    internal fun continueDownload(): Continued {
+    internal fun continueDownload(by: String = DownloadCarrier.SYSTEM, stop: Cancellation? = null): Continued {
         if (closed || !owedFile.isFile) return Continued.DONE
+        if (stop?.isCancelled == true) return Continued.RETRY
+        val run = if (stop == null) backgroundCancel else Cancellation()
+        val links = if (stop == null) emptyList() else listOf(backgroundCancel.whenCancelled { run.cancel() }, stop.whenCancelled { run.cancel() })
         return try {
-            runBlocking {
-                modelLock.withLock {
-                    withContext(Dispatchers.IO) {
-                        runInterruptible {
-                            val o = try { Json.parse(owedFile.readText()) as? Map<*, *> } catch (_: Exception) { null }
-                            when {
-                                closed || o == null -> Continued.DONE
-                                else -> {
-                                    val target = target(o["version"] as? String, refresh = true)
-                                    val store = store(target)
-                                    admit(store, target)
-                                    download(store, target, null, background = true)
-                                    Continued.DONE
-                                }
-                            }
-                        }
-                    }
+            // 38.5 item 3: the app's downloads first, under the model lock (a call of the app waits for them, or joins
+            // them); then the SDK's (the accelerator's build) outside it, as its first fetch runs: a call of the app
+            // never waits for a program it does not need (110 to 167 MB)
+            val app = runBlocking {
+                // the wait for the app's download ends with the stop too
+                val job = coroutineContext[kotlinx.coroutines.Job]
+                val waiting = stop?.whenCancelled { job?.cancel() }
+                try { modelLock.withLock {
+                    withContext(Dispatchers.IO) { runInterruptible { resumeKinds(by, run, sdk = false) } }
+                } } finally {
+                    waiting?.close()
                 }
             }
-        } catch (e: TajweedError) {
-            if (retryable(e)) Continued.RETRY else {
-                settle(job = false)
-                Continued.GAVE_UP
+            val sdk = if (closed || run.isCancelled) Continued.RETRY else resumeKinds(by, run, sdk = true)
+            val out = when {
+                app == Continued.RETRY || sdk == Continued.RETRY -> Continued.RETRY
+                app == Continued.GAVE_UP || sdk == Continued.GAVE_UP -> Continued.GAVE_UP
+                else -> Continued.DONE
             }
+            // 38.4: the work never ends while something is owed: an entry left without a failure (no network for the
+            // accelerator's build, the reference data waiting for an open model's close) is tried again
+            if (out == Continued.DONE && owedFile.isFile && !closed) Continued.RETRY else out
+        } catch (e: TajweedError) {
+            // 38.3: the owed record stays; the next start goes on with it
+            if (stop?.isCancelled == true || retryable(e)) Continued.RETRY else Continued.GAVE_UP
         } catch (_: Exception) {
             Continued.RETRY
+        } finally {
+            links.forEach { try { it.close() } catch (_: Exception) {} }
         }
     }
+
+    /**
+     * The owed downloads of the app ([sdk] false: the CPU set, another context, the reference data) or of the SDK (the
+     * accelerator's build, and an update's entry, which Android never writes), from the record as it stands now.
+     */
+    private fun resumeKinds(by: String, cancel: Cancellation, sdk: Boolean): Continued {
+        if (closed) return Continued.DONE
+        val o = OwedRecord.read(owedFile) ?: return Continued.DONE
+        val mine = o.downloads.filter { (it.by == OwedDownload.SDK || it.kind in SDK_KINDS) == sdk }
+        if (mine.isEmpty()) return Continued.DONE
+        // 38.5: the hosts and P from the config in force on the device, not a new config request before the resume (a
+        // device without one asks for it)
+        val target = target(o.version, refresh = cloud.currentConfig == null)
+        val store = store(target)
+        admit(store, target)
+        return resumeOwed(OwedRecord(o.version, mine), store, target, by, cancel)
+    }
+
+    /**
+     * SDK 4.0.5: every owed download of [o], the app's first (the CPU set, another context,
+     * the reference data), then the SDK's (the accelerator's build; Android has no download of an update of its own: a
+     * newer build comes as the app's next first install). One that names another build than the config in force ended
+     * when the build moved on: the app's CPU set moves to the new build (its manifest first), anything else is dropped.
+     * Each goes on from its kept bytes; one that fails leaves its entry and the next is still tried. The worst outcome is
+     * the run's ([Continued.RETRY] before [Continued.GAVE_UP]).
+     */
+    private fun resumeOwed(o: OwedRecord, store: ModelStore, t: Target, by: String, cancel: Cancellation): Continued {
+        val order = o.downloads.sortedBy { OwedDownload.KINDS.indexOf(it.kind) }
+        val progress: (Long, Long) -> Unit = { done, total -> for (l in resumeListeners) try { l(done, total) } catch (_: Exception) {} }
+        var out = Continued.DONE
+        for (d in order) {
+            if (cancel.isCancelled) return Continued.RETRY
+            val moved = d.build != null && d.build != t.build
+            if (moved && d.kind != OwedDownload.FIRST_INSTALL) {
+                settle(d.kind, d.context, job = false)
+                continue
+            }
+            // the app's CPU set moves to the build in force: owed as its first install, from its manifest
+            if (moved) reowe(OwedDownload.FIRST_INSTALL) { it.copy(build = t.build, modelId = t.modelId, folder = null, confirmed = true) }
+            try {
+                when (d.kind) {
+                    OwedDownload.FIRST_INSTALL -> download(store, t, progress, background = true, by = by, cancel = cancel)
+                    OwedDownload.CONTEXT -> download(store, t, progress, background = true, by = by, cancel = cancel, context = d.context)
+                    OwedDownload.REFERENCE -> resumeReference(store, t, cancel, carrierOf(by, true))
+                    OwedDownload.ACCELERATOR -> resumeAccelerator(store, t, d.context, cancel, carrierOf(by, true))
+                    // an update of the build: no such download on Android (a newer build is the app's first install)
+                    else -> settle(d.kind, d.context, job = false)
+                }
+            } catch (e: TajweedError) {
+                // 38.3: the owed entry stays; the next run goes on with it
+                out = if (retryable(e) || out == Continued.RETRY) Continued.RETRY else Continued.GAVE_UP
+            }
+        }
+        return out
+    }
+
+    /** SDK 4.0.5: the reference data resumed and installed (no model is open at a start). */
+    private fun resumeReference(store: ModelStore, t: Target, cancel: Cancellation, carrier: DownloadCarrier) {
+        lease(store, t)
+        val b = protectedBuild(store, manifest(store, t))
+        val files = ModelProfile.reference(b.manifest).filter { it.encoding == ModelManifest.Encoding.QLE1 && !b.installed(it) }
+        if (files.isNotEmpty()) {
+            store.fetch(files.filter { !store.downloader.isInPlace(it) }, cancel, carrier)
+            // with a model open the forms wait for the next open (prepareReference), and the entry with them
+            if (model != null) return
+            b.install(files, { store.downloader.isInPlace(it) }, { store.downloader.local(it) })
+        }
+        settle(OwedDownload.REFERENCE, null, job = false)
+    }
+
+    /**
+     * SDK 4.0.5: the accelerator's build of [ctx] resumed at once, with
+     * no backoff (a cut download is not a failure of the pipeline), through the same gates as its first fetch
+     * ([acceleratorFetch]); installed at the next open. A gate that says no ends it (not owed any more).
+     */
+    private fun resumeAccelerator(store: ModelStore, t: Target, ctx: String?, cancel: Cancellation, carrier: DownloadCarrier) {
+        lease(store, t)
+        val b = protectedBuild(store, manifest(store, t))
+        val c = ctx?.takeIf { it in b.manifest.contexts } ?: firstContext(b.manifest)
+        acceleratorFetch(store, b, c, null, cancel, carrier = carrier)
+    }
+
+    /** SDK 4.0.5: a download is owed (the record is there): the work must not end for good. */
+    internal val downloadOwed: Boolean get() = owedFile.isFile
 
     private fun openModel(version: String?): TajweedModel {
         // the first open of a process asks the config, unless one was answered in the last minutes (28.11 item 5: also by
@@ -911,6 +1295,7 @@ public class TajweedClient internal constructor(
             recited = { s, r -> recited.report(s, r) },
             chunkDropped = { droppedChunks.incrementAndGet() },
             accelerator = { ctx -> acceleratorPlan(b, ctx) },
+            notAttested = { leaseNoAccelNow },
             onClose = { m ->
                 if (model === m) model = null
                 // the files of a Model that was open at a refusal go once it is closed
@@ -954,8 +1339,13 @@ public class TajweedClient internal constructor(
     private fun ensureContext(store: ModelStore, b: ProtectedBuild, ctx: String): ModelFolder {
         val missing = try { store.missingCpu(ctx, b) } catch (_: Exception) { emptyList() }
         var got = false
+        // SDK 4.0.5: owed from its first request until it is ready
+        if (missing.isNotEmpty()) owe(OwedDownload(OwedDownload.CONTEXT, b.manifest.build, current()?.modelId, ctx, OwedDownload.APP,
+            store.filesBase.ifEmpty { null }, confirmed = true))
         return try {
-            store.ensureCpu(b, ctx, backgroundCancel, { p -> if (p.bytes > 0) got = true })
+            store.ensureCpu(b, ctx, backgroundCancel, { p -> if (p.bytes > 0) got = true }).also {
+                if (missing.isNotEmpty()) settle(OwedDownload.CONTEXT, ctx, job = true)
+            }
         } catch (e: RecognizerException.DownloadFailed) {
             throw when {
                 e.cause is NetworkNotPermitted -> RecognizerException.NetworkNotPermitted(e)
@@ -979,18 +1369,25 @@ public class TajweedClient internal constructor(
 
     /**
      * 21.6 item 1: the lease in force allows no accelerator program for [b]'s key: no attempt and nothing counted; said
-     * as the config's deny list says a denial (the `denylist` demotion with detail `lease_no_accel`), once while it
-     * holds: a lease that allows programs ends it ([leaseAccepted]).
+     * once while it holds, as the reason `not_attested` (SDK 4.0.5, 21.2; `denylist` when its switch is off,
+     * [ai.quranlab.tajweedformer.cloud.Promo.sendNotAttested]) with detail `lease_no_accel`, and
+     * `model.backend` names it ([leaseNoAccelNow]). A lease that allows programs ends it ([leaseAccepted]).
      */
     private fun noteLeaseNoAccel(b: ProtectedBuild, ctx: String) {
         val soc = platform.soc ?: return
+        leaseNoAccelNow = true
         if (!deniedSaid.add("${accelKey(b, soc, ctx)}|$LEASE_NO_ACCEL")) return
         try {
             cloud.telemetry.promotion(ai.quranlab.tajweedformer.core.PromotionInfo(soc, b.manifest.build, ctx, promoted = false,
-                failedAt = "download", reason = "denylist", detail = LEASE_NO_ACCEL, version = b.manifest.version ?: ""))
+                failedAt = "download", reason = ai.quranlab.tajweedformer.cloud.Promo.NOT_ATTESTED, detail = LEASE_NO_ACCEL,
+                version = b.manifest.version ?: ""))
         } catch (_: Exception) {
         }
     }
+
+    /** SDK 4.0.5: the lease in force allows no accelerator program where this device would run one ([noteLeaseNoAccel]),
+     *  until a lease that allows them ([leaseAccepted]). `model.backend` then says the reason `not_attested`. */
+    @Volatile private var leaseNoAccelNow = false
 
     /**
      * 21.6 item 2: at every lease the Core accepts (a new install's, a renewal, a lease after a refusal ended) the SDK
@@ -1004,6 +1401,7 @@ public class TajweedClient internal constructor(
             work.execute {
                 try {
                     if (closed || !accelAllowed()) return@execute
+                    leaseNoAccelNow = false
                     deniedSaid.removeIf { it.endsWith("|$LEASE_NO_ACCEL") }
                     val m = model ?: return@execute
                     m.promoteAgain()
@@ -1045,6 +1443,8 @@ public class TajweedClient internal constructor(
      * SoC id as `chip`, `os_build` as RELEASE/ID/INCREMENTAL, the device model). The rule's reason, or null.
      */
     private fun accelDenied(b: ProtectedBuild, soc: String): String? = try {
+        // the device proof of live promotion only: Tensor programs are denied for SDK 4.0 by the config
+        if (ai.quranlab.tajweedformer.core.LiveProof.ignoreAccelDeny) null else
         cloud.forcedBackend(b.manifest.revision)?.let { "denylist ($it)" }
             ?: cloud.accelDenied("npu:$soc", b.manifest.revision, platform.osBuildReport.ifEmpty { null },
                 platform.cloud.device.modelCode, soc, null)
@@ -1074,7 +1474,13 @@ public class TajweedClient internal constructor(
             report = { p -> try { cloud.telemetry.promotion(p) } catch (_: Exception) {} },
             minSpeedup = { cloud.currentConfig?.flags?.accelMinSpeedup },
             os = platform.osBuild, clock = platform.cloud.clock, dispatchId = folder.id,
-            allowed = { accelAllowed() }, leaseNoAccel = { noteLeaseNoAccel(b, ctx) })
+            allowed = { accelAllowed() }, leaseNoAccel = { noteLeaseNoAccel(b, ctx) },
+            // SDK 4.0.5: live promotion's switch, the device's conditions and the take's tally
+            liveFlag = { ai.quranlab.tajweedformer.core.LiveProof.flagOverride?.invoke() ?: cloud.currentConfig?.flags?.livePromotion },
+            conditions = { platform.liveConditions() },
+            liveTally = { t -> try { cloud.telemetry.liveTally(b.manifest.version ?: "", ctx, b.manifest.build, t) } catch (_: Exception) {} },
+            liveConstants = ai.quranlab.tajweedformer.core.LiveProof.constants ?: ai.quranlab.tajweedformer.core.LiveConstants.RELEASED,
+            liveLog = ai.quranlab.tajweedformer.core.LiveProof.log)
     }
 
     /**
@@ -1134,47 +1540,75 @@ public class TajweedClient internal constructor(
         if (choice.why != null) noteUnusable(b, ctx, choice)
         val files = choice.files.filter { !b.installed(it) && !store.downloader.isInPlace(it) }
         if (files.isEmpty() || closed) return
-        val nothingInstalled = choice.files.none { b.installed(it) }
         work.execute {
             try {
-                if (offline()) return@execute
-                val c = leases?.core() ?: return@execute
-                // 21.6: no program while the lease allows none (said once, never counted); asked again at the next lease
-                if (!c.accelAllowed()) {
-                    noteLeaseNoAccel(b, ctx)
-                    return@execute
-                }
-                // a firmware the Core refuses is known before the download (AcceleratorGate.firmwareRefused)
-                val soc = platform.soc
-                val host = if (nothingInstalled) m?.acceleratorHost() else null
-                if (soc != null && host != null &&
-                    ai.quranlab.tajweedformer.core.AcceleratorGate.firmwareRefused(host, "npu:$soc", choice.dispatch?.folder?.dir?.path)) {
-                    accelRecords.hold(accelKey(b, soc, ctx), ai.quranlab.tajweedformer.core.AcceleratorRecords.FIRMWARE,
-                        "before the download: qlc_accel_prepare (accel_firmware)", SdkInfo.VERSION, platform.osBuild, platform.cloud.clock(),
-                        mapOf("dispatch" to (choice.dispatch?.id ?: ai.quranlab.tajweedformer.core.DispatchLibrary.NONE)))
-                    try {
-                        cloud.telemetry.promotion(ai.quranlab.tajweedformer.core.PromotionInfo(soc, b.manifest.build, ctx, promoted = false,
-                            failedAt = "download", reason = "firmware", detail = "accel_firmware", version = b.manifest.version ?: ""))
-                    } catch (_: Exception) {
-                    }
-                    return@execute
-                }
-                store.fetch(files, backgroundCancel)
+                acceleratorFetch(store, b, ctx, m, backgroundCancel, choice)
             } catch (_: Exception) {
             }
         }
+    }
+
+    /**
+     * The gates of an accelerator program's download and the download ([fetchAccelerator]; SDK 4.0.5, also a resume at
+     * the start, [resumeAccelerator]): a network, the lease allowing programs (21.6), a firmware the Core takes. Owed
+     * (38.3, kind `accelerator`, asked by the SDK) from its first request until its files are in place; a gate that says
+     * no ends what was owed. Throws the download's failure (its entry stays).
+     */
+    private fun acceleratorFetch(store: ModelStore, b: ProtectedBuild, ctx: String, m: TajweedModel?, cancel: Cancellation,
+                                 chosen: ai.quranlab.tajweedformer.core.AcceleratorGate.Choice? = null,
+                                 carrier: DownloadCarrier = DownloadCarrier.APP_CALL) {
+        val choice = chosen ?: acceleratorChoice(b, ctx)
+        val files = choice.files.filter { !b.installed(it) && !store.downloader.isInPlace(it) }
+        fun notOwed() = settle(OwedDownload.ACCELERATOR, ctx, job = true)
+        if (files.isEmpty() || closed) {
+            if (files.isEmpty()) notOwed()
+            return
+        }
+        if (offline()) return
+        val nothingInstalled = choice.files.none { b.installed(it) }
+        val c = leases?.core() ?: return
+        // 21.6: no program while the lease allows none (said once, never counted); asked again at the next lease
+        if (!c.accelAllowed()) {
+            noteLeaseNoAccel(b, ctx)
+            notOwed()
+            return
+        }
+        // a firmware the Core refuses is known before the download (AcceleratorGate.firmwareRefused)
+        val soc = platform.soc
+        val host = if (nothingInstalled) m?.acceleratorHost() else null
+        if (soc != null && host != null &&
+            ai.quranlab.tajweedformer.core.AcceleratorGate.firmwareRefused(host, "npu:$soc", choice.dispatch?.folder?.dir?.path)) {
+            accelRecords.hold(accelKey(b, soc, ctx), ai.quranlab.tajweedformer.core.AcceleratorRecords.FIRMWARE,
+                "before the download: qlc_accel_prepare (accel_firmware)", SdkInfo.VERSION, platform.osBuild, platform.cloud.clock(),
+                mapOf("dispatch" to (choice.dispatch?.id ?: ai.quranlab.tajweedformer.core.DispatchLibrary.NONE)))
+            try {
+                cloud.telemetry.promotion(ai.quranlab.tajweedformer.core.PromotionInfo(soc, b.manifest.build, ctx, promoted = false,
+                    failedAt = "download", reason = "firmware", detail = "accel_firmware", version = b.manifest.version ?: ""))
+            } catch (_: Exception) {
+            }
+            notOwed()
+            return
+        }
+        owe(OwedDownload(OwedDownload.ACCELERATOR, b.manifest.build, current()?.modelId, ctx, OwedDownload.SDK, store.filesBase.ifEmpty { null }, confirmed = true))
+        store.fetch(files, cancel, carrier)
+        notOwed()
     }
 
     /** The build's reference data (R3: role `reference`, about 1 MB) downloaded and installed with the model. */
     private fun prepareReference(store: ModelStore, b: ProtectedBuild) {
         val files = ModelProfile.reference(b.manifest).filter { it.encoding == ModelManifest.Encoding.QLE1 && !b.installed(it) }
         if (files.isEmpty()) return
-        // any network; with none at all the fetch is left for the next open, and what is on the device is installed
-        if (files.any { !store.downloader.isInPlace(it) } && !offline()) try { store.fetch(files, backgroundCancel) } catch (_: Exception) {}
+        // any network; with none at all the fetch is left for the next open, and what is on the device is installed.
+        // SDK 4.0.5: owed from its first request until it is installed
+        if (files.any { !store.downloader.isInPlace(it) } && !offline()) {
+            owe(OwedDownload(OwedDownload.REFERENCE, b.manifest.build, current()?.modelId, null, OwedDownload.APP, store.filesBase.ifEmpty { null }, confirmed = true))
+            try { store.fetch(files, backgroundCancel) } catch (_: Exception) {}
+        }
         try {
             b.install(files, { store.downloader.isInPlace(it) }, { store.downloader.local(it) })
         } catch (_: Exception) {
         }
+        if (files.all { b.installed(it) }) settle(OwedDownload.REFERENCE, null, job = true)
     }
 
     /** The marker of a session that ran on this install (17.1: the index is fetched only after one). */
@@ -1250,8 +1684,20 @@ public class TajweedClient internal constructor(
     /** The index loaded into the Core for the build of the last open (at most once per open); false: not loaded. */
     private fun ensureRecitedIndex(): Boolean = recitedIndex.ensure()
 
+    // SDK 4.0.5: a download that is owed goes on at once, on a thread of its own beside the launch (never
+    // behind the register, the config or the flush), from the bytes kept on the device. Last of the Client's
+    // initialisation, so everything the download uses is in place.
+    init {
+        if (autoLaunch && owedFile.isFile) {
+            try { Thread({ try { continueDownload(DownloadCarrier.START) } catch (_: Exception) {} }, "tajweedformer-resume").apply { isDaemon = true }.start() } catch (_: Exception) {}
+        }
+    }
+
     public companion object {
         private val CURRENT = AtomicReference<TajweedClient?>(null)
+
+        /** The owed kinds the SDK asks for itself (38.5 item 3: resumed after the app's, outside the model lock). */
+        private val SDK_KINDS = setOf(OwedDownload.UPDATE, OwedDownload.ACCELERATOR)
 
         /**
          * The process's Client, or null while there is none. There is one Client per process (a second one while the

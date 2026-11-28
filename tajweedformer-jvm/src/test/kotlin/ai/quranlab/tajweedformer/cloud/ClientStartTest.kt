@@ -117,11 +117,13 @@ class ClientStartTest : OpenChecked() {
     fun theDiagnosisHasTheProtectedObjectBeforeAnyLease() {
         val c = client(inForeground = false, autoLaunch = false)
         val p = kotlinx.coroutines.runBlocking { c.diagnose() }.toMap()["protected"] as Map<*, *>
-        // contract sdk_4.0.0/DIAGNOSIS_40.md: every name there, no key yet, no lease
-        assertEquals(listOf("keyStore", "lease", "leaseExpires", "leaseClass", "refreshAfter", "graceUntil", "core"), p.keys.toList())
+        // contract sdk_4.0.0/DIAGNOSIS_40.md: every name there, no key yet, no lease; SDK 4.0.5 (25.4) `attestation` and
+        // `lastFailure` after `core`
+        assertEquals(listOf("keyStore", "lease", "leaseExpires", "leaseClass", "refreshAfter", "graceUntil", "core", "attestation", "lastFailure"), p.keys.toList())
         assertNull(p["keyStore"])
         assertEquals("none", p["lease"])
-        for (k in listOf("leaseExpires", "leaseClass", "refreshAfter", "graceUntil")) assertNull(k, p[k])
+        for (k in listOf("leaseExpires", "leaseClass", "refreshAfter", "graceUntil", "lastFailure")) assertNull(k, p[k])
+        assertEquals(mapOf("state" to "none", "why" to null, "failures" to 0, "nextTry" to null), p["attestation"])
         // the eleven fields of 3.0 and downloadProtocol come first, as before; 4.0.1's endpoints after protected (25.3)
         assertEquals(listOf("protected", "endpoints"), c.let { kotlinx.coroutines.runBlocking { it.diagnose() } }.toMap().keys.toList().takeLast(2))
     }

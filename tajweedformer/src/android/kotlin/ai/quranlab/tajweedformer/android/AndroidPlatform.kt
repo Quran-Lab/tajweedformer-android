@@ -23,8 +23,12 @@ import ai.quranlab.tajweedformer.sharing.Sharing
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.Application
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -89,6 +93,7 @@ internal object AndroidPlatform {
         // before the lifecycle hooks: the activity that is in front already (3.1.5 learnt it only from callbacks, so
         // a Client made after the activity resumed had none: asks were lost and listen() was microphone_denied)
         val seeded = seedForeground(context)
+        watchLockAndLeave(app)
         val storage = options.storage ?: storage(app)
         // made after an activity started: no callback will count this opening, so the making of the client does
         val c = TajweedClient(key, options, platform(app, options, storage, inForeground = seeded))
@@ -96,7 +101,24 @@ internal object AndroidPlatform {
         return c
     }
 
+    /**
+     * SDK 4.0.5: a take's kept audio (the failover's, a live promotion's) in anonymous shared memory, outside the Java
+     * heap (ART keeps a direct buffer on it): Android 8.1 (API 27) and later. Each block is unmapped and closed when the
+     * take lets its audio go. A block the system cannot give (no file handle, no memory) is taken from the heap
+     * instead, and when the heap cannot give one either the take keeps nothing more and goes on (TakeAudio).
+     */
+    internal val sharedBlocks = ai.quranlab.tajweedformer.core.TakeAudio.Blocks { n ->
+        val m = android.os.SharedMemory.create("tajweedformer-take", n)
+        // a mapping that fails lets the handle go before the error reaches TakeAudio (which takes a heap block then)
+        val b = try { m.mapReadWrite() } catch (e: Exception) { try { m.close() } catch (_: Exception) {}; throw e }
+        b to {
+            try { android.os.SharedMemory.unmap(b) } catch (_: Exception) {}
+            try { m.close() } catch (_: Exception) {}
+        }
+    }
+
     private fun platform(app: Context, options: TajweedClientOptions, storage: File, inForeground: Boolean): ClientPlatform {
+        if (Build.VERSION.SDK_INT >= 27) ai.quranlab.tajweedformer.core.TakeAudio.allocator = sharedBlocks
         val debug = app.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
         val network = AndroidNetwork(app)
         val microphone = AndroidMicrophone(app)
@@ -129,7 +151,41 @@ internal object AndroidPlatform {
             modelRanges = ai.quranlab.tajweedformer.RangePlan.DEFAULT,
             // the download goes on when the app leaves or its process ends (SDK 3.1.3); a debuggable app can turn it off
             downloads = if (debug && !DebugHooks.backgroundDownloads) null else ModelDownloads(app),
+            // SDK 4.0.5: battery saver, the battery, the thermal status
+            liveConditions = { liveConditions(app) },
         ).also { if (debug) DebugHooks.watchDownloads() }
+    }
+
+    /**
+     * Contract 30.2 items 6 to 8 on Android: battery saver (`PowerManager.isPowerSaveMode`), the battery's level and
+     * whether it charges (the sticky ACTION_BATTERY_CHANGED), and the thermal status (API 29+: NONE and LIGHT are
+     * `nominal` and `fair`, MODERATE and up worse). What cannot be read is left as not known (it holds nothing back).
+     */
+    internal fun liveConditions(app: Context): ai.quranlab.tajweedformer.core.LiveConditions {
+        val pm = try { app.getSystemService(Context.POWER_SERVICE) as? PowerManager } catch (_: Exception) { null }
+        val lowPower = try { pm?.isPowerSaveMode == true } catch (_: Exception) { false }
+        var level: Double? = null
+        var charging = false
+        try {
+            val b = app.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+            if (b != null) {
+                val l = b.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+                val scale = b.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, -1)
+                if (l >= 0 && scale > 0) level = l.toDouble() / scale
+                val st = b.getIntExtra(android.os.BatteryManager.EXTRA_STATUS, -1)
+                charging = st == android.os.BatteryManager.BATTERY_STATUS_CHARGING || st == android.os.BatteryManager.BATTERY_STATUS_FULL
+            }
+        } catch (_: Exception) {
+        }
+        val thermal = if (Build.VERSION.SDK_INT >= 29) try {
+            when (pm?.currentThermalStatus) {
+                null, PowerManager.THERMAL_STATUS_NONE -> "nominal"
+                PowerManager.THERMAL_STATUS_LIGHT -> "fair"
+                PowerManager.THERMAL_STATUS_MODERATE -> "serious"
+                else -> "critical"
+            }
+        } catch (_: Exception) { "nominal" } else "nominal"
+        return ai.quranlab.tajweedformer.core.LiveConditions(lowPower = lowPower, battery = level, charging = charging, thermal = thermal)
     }
 
     /**
@@ -258,7 +314,7 @@ internal object AndroidPlatform {
             client(context, key, TajweedClientOptions(
                 appId = o["app_id"] as? String, appVersion = o["app_version"] as? String, storage = (o["storage"] as? String)?.let(::File),
                 appBuild = o["app_build"] as? String,
-            ))
+            )).also { it.byWork = true }
         } catch (_: Exception) {
             TajweedClient.current
         }
@@ -325,6 +381,48 @@ internal object AndroidPlatform {
 
     // ---- the process's foreground and background ----
 
+    private var watching = false
+
+    /**
+     * SDK 4.0.5: what [ai.quranlab.tajweedformer.core.NotNowWatch] needs to tell a prepare of the NPU
+     * program that the device's lock or the app's leaving cut (the cached-apps freezer stops a process that left the
+     * foreground, its prepare included, and the prepare's deadline then fires when it thaws) from a failure of the build.
+     * Once per process. Locked is KeyguardManager.isDeviceLocked (a PIN, pattern or password is needed). A lock is
+     * counted when the screen goes off with the device locked, and when the keyguard of a secure device is dismissed
+     * (ACTION_USER_PRESENT: it was locked until then), so a lock that came after the screen went off is seen at the
+     * unlock. The app is in the background while no activity of the process is started (as ProcessLifecycleOwner sees
+     * it); its leaving is counted when the last activity stops for anything but a configuration change ([Lifecycle]).
+     */
+    @Synchronized
+    private fun watchLockAndLeave(app: Context) {
+        if (watching) return
+        watching = true
+        val w = ai.quranlab.tajweedformer.core.NotNowWatch
+        val km = try { app.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager } catch (_: Exception) { null }
+        w.lockedNow = { km?.isDeviceLocked == true }
+        w.backgroundNow = { synchronized(AndroidPlatform) { started <= 0 } }
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                when (i.action) {
+                    Intent.ACTION_SCREEN_OFF -> if (try { km?.isDeviceLocked == true } catch (_: Exception) { false }) w.locked()
+                    Intent.ACTION_USER_PRESENT -> {
+                        if (try { km?.isDeviceSecure == true } catch (_: Exception) { false }) w.locked()
+                        w.back()
+                    }
+                }
+            }
+        }
+        val f = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        try {
+            // system broadcasts only: not exported (the flag is Android 13's; Android 14 asks for one)
+            if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(r, f, Context.RECEIVER_NOT_EXPORTED) else app.registerReceiver(r, f)
+        } catch (_: Exception) {
+        }
+    }
+
     /** Hooks the client to the activity lifecycle; returns what unhooks it. */
     private fun register(app: Context, c: TajweedClient): () -> Unit {
         client = c
@@ -377,6 +475,8 @@ internal object AndroidPlatform {
                 changingConfig = false
                 // a cold start or back in the foreground: a launch counted, the day's registration, the config, deliveries due
                 if (reopened) client?.foreground()
+                // 21.7: a promotion waiting for the foreground goes on
+                ai.quranlab.tajweedformer.core.NotNowWatch.back()
             }
             updateTicker()
         }
@@ -388,6 +488,8 @@ internal object AndroidPlatform {
                 if (a.isChangingConfigurations) {
                     changingConfig = true
                 } else {
+                    // 21.7: a prepare of the NPU program under way now is not the build's if it fails
+                    ai.quranlab.tajweedformer.core.NotNowWatch.left()
                     // in the background: a `listen` take ends, and a telemetry send point (sealed on disk, sent by WorkManager)
                     client?.background()
                 }

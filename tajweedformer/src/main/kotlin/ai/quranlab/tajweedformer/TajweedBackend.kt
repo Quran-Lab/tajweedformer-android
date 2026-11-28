@@ -17,7 +17,8 @@ public class TajweedBackend internal constructor(
     /** Where the promotion stands. */
     public val stage: Stage,
     /** Null, or the stable reason code of a failed or demoted promotion (the codes of the incident reports:
-     *  `golden_mismatch`, `compile_error`, `failover`, `denylist`, ...). */
+     *  `golden_mismatch`, `compile_error`, `failover`, `denylist`, ...). SDK 4.0.5: `not_attested` on the CPU when the
+     *  lease in force allows no accelerator program (an install that is not attested). */
     public val reason: String? = null,
 ) {
     public enum class Kind { CPU, ACCELERATOR }
@@ -47,6 +48,9 @@ public class TajweedBackend internal constructor(
 
         /** The CPU after the accelerator failed in a take (the 2.0.2 failover). */
         val DEMOTED = TajweedBackend(Kind.CPU, "cpu", Stage.DEMOTED, "failover")
+
+        /** SDK 4.0.5: the CPU because the lease in force allows no accelerator program. */
+        val NOT_ATTESTED = TajweedBackend(Kind.CPU, "cpu", Stage.CPU, "not_attested")
 
         /** The Backend that ran a chunk. */
         fun ofChunk(b: Backend, soc: String?): TajweedBackend =

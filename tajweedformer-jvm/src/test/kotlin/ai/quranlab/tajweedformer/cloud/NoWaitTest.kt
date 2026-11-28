@@ -178,7 +178,10 @@ class NoWaitTest : ai.quranlab.tajweedformer.OpenChecked() {
             val job = Job()
             val c = client(downloads = job)
             assertEquals("the job given again at the start, on any network", 1, job.owed.get())
-            assertEquals("the stored network rule dropped", mapOf("version" to null), Json.parse(owed.readText()))
+            // the stored network rule dropped (38.3: the record of 4.0.5, the CPU set's download, the pin kept)
+            (Json.parse(owed.readText()) as Map<*, *>).let { o ->
+                assertTrue("the stored network rule dropped: $o", !o.containsKey("unmetered_only") && o.containsKey("version") && o["version"] == null)
+            }
             assertTrue("a request at the start: ${kit.paths()}", kit.paths().isEmpty())
             assertEquals(Continued.DONE, c.continueDownload())
             // the rest of the weights (a resume of the part the cut left, or the whole file)
@@ -199,13 +202,20 @@ class NoWaitTest : ai.quranlab.tajweedformer.OpenChecked() {
     @Suppress("UNCHECKED_CAST")
     @Test
     fun theJobsDownloadCountsWithTheFirstProcesssForItsHost() = runBlocking {
-        withTimeout(120_000) {
+        // 34.9.2's send after a download moves the counts into a body of their own; this test reads them unsealed
+        PerHostCounts.dlSends = 0
+        try { withTimeout(120_000) {
             val weights = kit.manifest.files.single { it.role == "weights" }.path
             kit.served.cut = { p -> if (p == weights) 100L else null }
+            // the files beside the weights answer after the cut has ended the call: a file that started once another one
+            // came whole could be cancelled before its request reached the stand-in, which the SDK counts and the
+            // stand-in never sees (it failed this test now and then, more often under a full suite's load)
+            kit.served.headDelayMs = { p -> if (p != weights && p != ai.quranlab.tajweedformer.ModelManifest.FILE_NAME) 300L else null }
             val first = client(downloads = Job())
             try { first.prefetch() } catch (_: TajweedError) {}
             first.close()
             kit.served.cut = null
+            kit.served.headDelayMs = null
             val c = client(downloads = Job())
             assertEquals(Continued.DONE, c.continueDownload())
             val ctx = TelemetryContext(AppIdentity("org.example.recite", "1.0"), DeviceProfile("Pixel8", "tensor_g3", 14, "14"))
@@ -232,6 +242,8 @@ class NoWaitTest : ai.quranlab.tajweedformer.OpenChecked() {
             assertEquals(1L, n(h, "unreachable"))
             assertEquals(files(all), n(h, "files"))
             assertTrue("bytes ${n(h, "bytes")} of ${whole(all)} to ${all.sumOf { it.sent }}", n(h, "bytes") in whole(all)..all.sumOf { it.sent })
+        } } finally {
+            PerHostCounts.dlSends = 4
         }
     }
 

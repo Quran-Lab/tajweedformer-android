@@ -90,7 +90,7 @@ class PublicContractTest : OpenChecked() {
         val bytes = javaClass.getResourceAsStream("/ai/quranlab/tajweedformer/errors.json")!!.use { it.readBytes() }
         val sha = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
         // recorded from the contract's errors.json; the copy in the SDK is never typed by hand
-        assertEquals("9b6c034e8a2ec73080b2621aef821d5f7117fa828a27c5f6cf97e672e044c880", sha)
+        assertEquals("8a13cc0a121ab6aa96cb6da808070702b90fbe7105ed11bb19d402396fdefa20", sha)
         // where the contract folder is at hand (not on CI), byte for byte
         val contract = (System.getProperty("TJ_ERRORS_JSON") ?: "").let(::File)
         if (contract.isFile) assertArrayEquals("the embedded catalogue differs from ${contract.path}", contract.readBytes(), bytes)

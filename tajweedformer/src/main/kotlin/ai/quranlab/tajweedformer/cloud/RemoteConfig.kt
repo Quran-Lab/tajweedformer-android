@@ -40,6 +40,13 @@ internal class RemoteConfig internal constructor(val raw: Map<String, Any?>, val
      */
     val shareAsk: Any? get() = raw["share_ask"]
 
+    /**
+     * SDK 4.0.5: `attest: "required"` at the top level, where the lease
+     * route refuses an unattested certificate of this SDK: the install attests before it leases. Any other value, or none,
+     * is none (never a config failure): the lease is asked at once and the attestation follows in the background.
+     */
+    val attestRequired: Boolean get() = raw["attest"] == "required"
+
     /** `flags.min_sdk`: the oldest SDK version the server serves this app's platform, when it sets one. */
     val minSdk: String? get() = ((raw["flags"] as? Map<*, *>)?.get("min_sdk") as? String)?.takeIf { ai.quranlab.tajweedformer.ModelManifest.isVersion(it) }
 
@@ -178,6 +185,12 @@ internal class RemoteConfig internal constructor(val raw: Map<String, Any?>, val
          *  promoted after its golden test, as a JSON number; [ai.quranlab.tajweedformer.core.AcceleratorSpeed.minSpeedup]
          *  makes missing, below 1.0 or not finite 1.0. */
         val accelMinSpeedup: Double? = null,
+        /** SDK 4.0.5: `download_split`, the switch of two hosts for one model file; absent or malformed:
+         *  share 0 (counted only). */
+        val downloadSplit: ai.quranlab.tajweedformer.DownloadSplit = ai.quranlab.tajweedformer.DownloadSplit.OFF,
+        /** SDK 4.0.5: `live_promotion` as sent, null when absent. Only `false` turns live promotion off
+         *  ([ai.quranlab.tajweedformer.core.LiveDecide.configValue]); the server sends nothing else. */
+        val livePromotion: Any? = null,
     ) {
         /** Whether a group of 17.8 or 17.9 is on. */
         fun metric(group: String): Boolean = metrics[group] != false
@@ -211,6 +224,8 @@ internal class RemoteConfig internal constructor(val raw: Map<String, Any?>, val
                     metrics = (m["metrics"] as? Map<String, Any?>)?.mapNotNull { (k, v) -> (v as? Boolean)?.let { k to it } }?.toMap() ?: emptyMap(),
                     shareFlac = m["share_flac"] == true,
                     accelMinSpeedup = (m["accel_min_speedup"] as? Number)?.toDouble(),
+                    downloadSplit = ai.quranlab.tajweedformer.DownloadSplit.parse(m["download_split"]),
+                    livePromotion = m["live_promotion"],
                 )
             }
         }

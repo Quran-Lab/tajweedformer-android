@@ -1,7 +1,9 @@
 package ai.quranlab.tajweedformer.cloud
 
+import ai.quranlab.tajweedformer.DownloadCarrier
 import ai.quranlab.tajweedformer.Json
 import ai.quranlab.tajweedformer.RecitedReport
+import ai.quranlab.tajweedformer.Restart
 import ai.quranlab.tajweedformer.SdkInfo
 import java.io.File
 
@@ -24,7 +26,7 @@ import java.io.File
 internal class Telemetry(
     private val dir: File,
     private val clock: () -> Long = System::currentTimeMillis,
-) : ModelHostMeter {
+) : ModelHostMeter, ApiMeter {
     /** The learner's own days (17.8), kept beside the counts (`<storage>/core/learner.json`); never sent. */
     private val learnerFile: File = File(dir.parentFile ?: dir, "core/learner.json")
 
@@ -95,6 +97,20 @@ internal class Telemetry(
             d.reasons[r] = (d.reasons[r] ?: 0) + 1
         }
         if (e.resumed) d.resumed++
+        persist(force = true)
+    }
+
+    /**
+     * SDK 4.0.5: a download ended. `resumed` once per download (its files' own events carry none), and
+     * its continuity counts, under the same entry (version, profile, build) as its files. Nothing is counted (and no entry
+     * made) for a download that neither went on from kept bytes nor has a count of 38.8.
+     */
+    fun downloadEnded(e: TajweedObserver.DownloadEnded) = rec { a ->
+        val n = DownloadCounts().also { it.ended(e) }
+        if (!e.resumed && !n.hasContinuity) return@rec
+        val d = a.downloads.getOrPut(DownloadKey(e.revision, DeviceProfile.token(e.profile) ?: "other", e.build)) { DownloadCounts() }
+        if (e.resumed) d.resumed++
+        d.addContinuity(n)
         persist(force = true)
     }
 
@@ -174,7 +190,15 @@ internal class Telemetry(
      */
     fun promotion(p: ai.quranlab.tajweedformer.core.PromotionInfo) = rec { a ->
         val c = a.promotion(PromoKey("npu", p.version, p.context, p.build))
-        if (p.failover) {
+        if (p.notNow != null) {
+            // SDK 4.0.5: a prepare the device's lock or the app's leaving cut: `not_now` only, never an
+            // attempt, a failure or a reason
+            if (p.notNow in Promo.NOT_NOW) inc(c.notNow, p.notNow)
+        } else if (p.demoted) {
+            // SDK 4.0.5: a live attempt's trouble took the promoted build back: no attempt, no failover
+            c.demoted++
+            inc(c.reasons, "failover")
+        } else if (p.failover) {
             c.failovers++
             inc(c.causes, "exception")
             c.demoted++
@@ -183,7 +207,9 @@ internal class Telemetry(
             c.attempts++
             if (p.promoted) c.promoted++ else {
                 p.failedAt?.takeIf { it in Promo.FAILED_AT }?.let { inc(c.failedAt, it) }
-                inc(c.reasons, p.reason?.takeIf { it in Promo.REASONS } ?: "other")
+                // 21.2: `not_attested` goes out behind its switch; switched off the state is a `denylist` count
+                val reason = if (p.reason == Promo.NOT_ATTESTED && !Promo.sendNotAttested) "denylist" else p.reason
+                inc(c.reasons, reason?.takeIf { it in Promo.REASONS } ?: "other")
             }
             p.compileMs?.let { Hist.compile(c.compileMs, it) }
             val acc = p.acceleratorMs
@@ -193,6 +219,17 @@ internal class Telemetry(
                 if (p.reason == Promo.SLOWER_THAN_CPU && c.slower.size < Promo.MAX_SLOWER) c.slower.add(acc to cpu)
             }
         }
+        persist(force = true)
+    }
+
+    /**
+     * SDK 4.0.5: a take's live promotion tally ([ai.quranlab.tajweedformer.core.LiveDecide.addTally]) into
+     * the day's `live` object of the key's `promotions` entry (backend `npu`, the model version, context and build).
+     */
+    fun liveTally(version: String, context: String, build: String, tally: Map<String, Any?>) = rec { a ->
+        if (tally.isEmpty()) return@rec
+        val c = a.promotion(PromoKey("npu", version, context, build))
+        ai.quranlab.tajweedformer.core.LiveDecide.addTally(c.live, tally)
         persist(force = true)
     }
 
@@ -212,6 +249,145 @@ internal class Telemetry(
     }
 
     override fun file(host: String) = onHost(host, true) { it.files++ }
+
+    override fun hedged(host: String) = onHost(host, false) { it.hedged++ }
+
+    override fun split(host: String, field: String, n: Long) = onHost(host, true) { c ->
+        when (field) {
+            "probes" -> c.probes++
+            "would_probe" -> c.wouldProbe++
+            "slow_switches" -> c.slowSwitches++
+            // 35.7 item 3: the decide's bad_body is 34.9.1's class
+            "bad_body" -> c.fail["bad_body"] = (c.fail["bad_body"] ?: 0) + 1
+            "gain" -> if (n in 0 until c.gain.size) c.gain[n.toInt()]++
+        }
+    }
+
+    override fun wasted(host: String, bytes: Long) = onHost(host, false) { c -> if (bytes > 0) c.wastedBytes += bytes }
+
+    override fun arm(host: String, acted: Boolean, failed: Boolean) = onHost(host, true) { c ->
+        (if (acted) c.armsActed else c.armsCount)[if (failed) 1 else 0]++
+    }
+
+    override fun fail(host: String, cls: String) = onHost(host, true) { c ->
+        if (cls in FailClass.KEYS) c.fail[cls] = (c.fail[cls] ?: 0) + 1
+    }
+
+    override fun proto(host: String, version: String) = onHost(host, false) { c ->
+        val i = FailClass.PROTO_KEYS.indexOf(version)
+        if (i >= 0) c.proto[i]++
+    }
+
+    override fun move(from: String, to: String, why: String) {
+        val t = to.lowercase(java.util.Locale.ROOT)
+        if (!HostNames.allowed(t) || t == from.lowercase(java.util.Locale.ROOT)) return
+        if (why !in FailClass.KEYS && why != "slow" && why != "hedge") return
+        // 34.9.7 item 4: at most 32 distinct (from, to, why) a UTC day, across all of its sends
+        onHost(from, true) { c ->
+            val k = t to why
+            val a = agg ?: return@onHost
+            val dayKey = "$from|$t|$why"
+            if (dayKey !in a.dayMoves && a.dayMoves.size >= PerHostCounts.MAX_MOVES) return@onHost
+            a.dayMoves.add(dayKey)
+            c.moves[k] = (c.moves[k] ?: 0) + 1
+        }
+    }
+
+    override fun outcome(host: String, key: String, cls: String?) = onHost(host, true) { c ->
+        if (key == "failed") {
+            if (cls != null && cls in FailClass.KEYS) c.outcomeFailed[cls] = (c.outcomeFailed[cls] ?: 0) + 1
+        } else if (key in OUTCOME_KEYS) {
+            c.outcome[key] = (c.outcome[key] ?: 0) + 1
+        }
+    }
+
+    // ---- 37 (SDK 4.0.5): the API requests per host and route, and the time to a ready model ----
+
+    override fun api(host: String, route: String, r: ApiRequest) {
+        val h = host.lowercase(java.util.Locale.ROOT)
+        if (!HostNames.allowed(h) || route !in ApiRoutes.ALL) return
+        rec { a ->
+            val k = ApiEntry.key(h, route)
+            // 37.4: at most 12 (host, route) pairs a UTC day; a request of a 13th is not counted
+            val e = a.api[k] ?: if (k in a.dayApi || a.dayApi.size < ApiCounts.MAX_PAIRS) ApiEntry().also { a.api[k] = it; a.dayApi.add(k) } else null
+            if (e != null) {
+                e.add(r)
+                persist(false)
+            }
+        }
+    }
+
+    override fun apiMove(from: String, route: String, to: String, why: String) {
+        val f = from.lowercase(java.util.Locale.ROOT)
+        val t = to.lowercase(java.util.Locale.ROOT)
+        if (!HostNames.allowed(f) || !HostNames.allowed(t) || f == t || route !in ApiRoutes.ALL || why !in FailClass.KEYS) return
+        rec { a ->
+            val k = ApiEntry.key(f, route)
+            val e = a.api[k] ?: return@rec
+            // 37.4: at most 4 distinct (to, why) per entry a UTC day; a 5th is not counted (its request still is)
+            val pairs = a.dayApiMoves.getOrPut(k) { LinkedHashSet() }
+            val m = "$t $why"
+            if (m !in pairs && pairs.size >= ApiCounts.MAX_MOVES) return@rec
+            pairs.add(m)
+            e.moves[t to why] = (e.moves[t to why] ?: 0) + 1
+            persist(false)
+        }
+    }
+
+    override fun ready(first: Boolean, seconds: Double?) = rec { a ->
+        (a.ready ?: ReadyCounts().also { a.ready = it }).add(first, seconds)
+        persist(force = true)
+    }
+
+    /** Tests (`steering_40.json` `hosts_send`): [add] (a vector's counts: 34.6's fields, `fail`, `proto`) into today's
+     *  counts of [host], as the requests would have counted them. */
+    internal fun addForTest(host: String, add: Map<*, *>) = onHost(host, true) { c ->
+        fun n(k: String) = (add[k] as? Number)?.toLong() ?: 0L
+        c.files += n("files").toInt(); c.bytes += n("bytes"); c.requests += n("requests").toInt(); c.unreachable += n("unreachable").toInt()
+        c.hedged += n("hedged").toInt(); c.slowSwitches += n("slow_switches").toInt()
+        (add["ttfb_ms"] as? List<*>)?.forEachIndexed { i, v -> if (i < c.ttfb.size) c.ttfb[i] += (v as Number).toInt() }
+        (add["kbps"] as? List<*>)?.forEachIndexed { i, v -> if (i < c.kbps.size) c.kbps[i] += (v as Number).toInt() }
+        (add["fail"] as? Map<*, *>)?.forEach { (k, v) -> c.fail[k as String] = (c.fail[k] ?: 0) + (v as Number).toInt() }
+        (add["proto"] as? Map<*, *>)?.forEach { (k, v) -> val i = FailClass.PROTO_KEYS.indexOf(k as? String); if (i >= 0) c.proto[i] += (v as Number).toInt() }
+    }
+
+    /**
+     * Contract 34.9.2 (SDK 4.0.4's, in Android from 4.0.5): the send after a download. Today's host counts not yet sealed
+     * are sealed alone into a delta of their own (the v2 head, `cohorts: []`, a fresh `report_id`, `hosts`), at most
+     * [PerHostCounts.dlSends] a UTC day; earlier days close as their deltas first. Returns whether a body was sealed:
+     * nothing when nothing was counted since the last seal (34.9.2 item 4), after the day's fourth (34.9.3 item 5), or
+     * with telemetry off.
+     */
+    fun sealHosts(ctx: TelemetryContext): Boolean {
+        if (!enabled || !PerHostCounts.send) return false
+        return try {
+            synchronized(lock) {
+                val today = Day.of(clock())
+                if (day != today) {
+                    persistNow()
+                    day = today
+                    agg = load(today) ?: DayAggregate()
+                }
+                // a delta never spans midnight (34.9.3 item 4): the days before close as their own deltas first
+                for (d in dayFiles()) if (d < today) sealDay(d, ctx)
+                val a = agg!!
+                val live = a.hosts.filterValues { !it.isBlank }
+                if (live.isEmpty() || a.dlSends >= PerHostCounts.dlSends) return@synchronized false
+                val id = newReportId()
+                val body = TelemetryPayload.hostsOnly(today, a, ctx, id) ?: return@synchronized false
+                writeSealed(today, id, body)
+                // the sealed counts start again from zero; the day keeps its hosts, the ones sealed, and its sends
+                a.sealedHosts.addAll(a.hosts.keys.take(PerHostCounts.MAX_HOSTS))
+                a.hosts.clear()
+                a.dlSends++
+                dirty = true
+                persistNow()
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     /** [body] on today's counts of [host]: a name of the allow-list only, and at most [PerHostCounts.MAX_HOSTS] a day. */
     private fun onHost(host: String, force: Boolean, body: (HostCounts) -> Unit) {
@@ -539,43 +715,62 @@ internal class Telemetry(
         return try {
             synchronized(lock) {
                 var n = 0
-                for (d in dayFiles()) {
-                    val f = File(dir, "$d.json")
-                    val a = if (d == day) agg else load(d)
-                    val id = newReportId()
-                    val body = a?.let { TelemetryPayload.build(d, it, ctx, id, metric) }
-                    if (body != null) {
-                        sealedDir.mkdirs()
-                        lastSeq = maxOf(clock(), lastSeq + 1)
-                        val name = "%s.%015d.%s.json".format(d, lastSeq, id)
-                        val tmp = File(sealedDir, "$name.tmp")
-                        tmp.writeBytes(body)
-                        val out = File(sealedDir, name)
-                        if (!tmp.renameTo(out)) { out.delete(); if (!tmp.renameTo(out)) throw java.io.IOException("cannot write $name") }
-                        n++
-                    }
-                    // what must not be counted again on this day (the takes it counted, its learner facts) stays with it
-                    val carried = a?.let { old -> DayAggregate().also { n -> old.m40.carryInto(n.m40); n.dayRules.addAll(old.dayRules); old.carryHosts(n) } }
-                    if (carried != null && (carried.m40.recitedIds.isNotEmpty() || carried.m40.learnerDone || carried.dayRules.isNotEmpty() ||
-                            carried.dayHosts.isNotEmpty())) {
-                        write(d, carried)
-                    } else {
-                        f.delete()
-                    }
-                    if (d == day) {
-                        // the open session goes on counting into a fresh aggregate (its cold start still pending); the
-                        // day's rules stay with the day, across its deltas
-                        val pending = session?.let { agg?.cohorts?.get(it)?.coldStartPending } == true
-                        agg = carried ?: DayAggregate()
-                        if (pending) session?.let { agg!!.cohort(it).coldStartPending = true }
-                        dirty = false
-                    }
-                }
+                for (d in dayFiles()) if (sealDay(d, ctx)) n++
                 n
             }
         } catch (_: Exception) {
             0
         }
+    }
+
+    /** One day's counts since the last seal become one sealed report (the caller holds the lock). */
+    private fun sealDay(d: String, ctx: TelemetryContext): Boolean {
+        val f = File(dir, "$d.json")
+        val a = if (d == day) agg else load(d)
+        // 37.4: a delta whose only content is the events route's own taken requests is not sealed:
+        // today it waits, unsealed, for a delta with anything else (or a failure); a day that ends so drops them
+        val idle = a?.idle() == true
+        if (idle && d == day) return false
+        val id = newReportId()
+        val body = if (idle) null else a?.let { TelemetryPayload.build(d, it, ctx, id, metric) }
+        if (body != null) {
+            writeSealed(d, id, body)
+            // 34.9.4: the hosts this body carries had their day's first entry sealed
+            if (PerHostCounts.send && a != null) a.sealedHosts.addAll(a.hosts.keys.take(PerHostCounts.MAX_HOSTS))
+            // 37.3 item 7, 37.5 item 6: the routes and the `ready` this body carries had their day's first entry sealed
+            if (ApiCounts.send && a != null) {
+                a.api.keys.forEach { k -> a.sealedRoutes.add(k.substringAfter(' ')) }
+                if (a.ready?.isEmpty == false) a.readySealed = true
+            }
+        }
+        // what must not be counted again on this day (the takes it counted, its learner facts) stays with it
+        val carried = a?.let { old -> DayAggregate().also { n -> old.m40.carryInto(n.m40); n.dayRules.addAll(old.dayRules); old.carryHosts(n) } }
+        if (carried != null && (carried.m40.recitedIds.isNotEmpty() || carried.m40.learnerDone || carried.dayRules.isNotEmpty() ||
+                carried.dayHosts.isNotEmpty() || carried.downloads.isNotEmpty() || carried.promotions.isNotEmpty())) {
+            write(d, carried)
+        } else {
+            f.delete()
+        }
+        if (d == day) {
+            // the open session goes on counting into a fresh aggregate (its cold start still pending); the
+            // day's rules stay with the day, across its deltas
+            val pending = session?.let { agg?.cohorts?.get(it)?.coldStartPending } == true
+            agg = carried ?: DayAggregate()
+            if (pending) session?.let { agg!!.cohort(it).coldStartPending = true }
+            dirty = false
+        }
+        return body != null
+    }
+
+    /** A sealed body, on disk before anything is sent (the caller holds the lock). */
+    private fun writeSealed(d: String, id: String, body: ByteArray) {
+        sealedDir.mkdirs()
+        lastSeq = maxOf(clock(), lastSeq + 1)
+        val name = "%s.%015d.%s.json".format(d, lastSeq, id)
+        val tmp = File(sealedDir, "$name.tmp")
+        tmp.writeBytes(body)
+        val out = File(sealedDir, name)
+        if (!tmp.renameTo(out)) { out.delete(); if (!tmp.renameTo(out)) throw java.io.IOException("cannot write $name") }
     }
 
     /** Sealed reports not yet accepted, oldest first; unsent ones older than 7 days are deleted. */
@@ -616,6 +811,9 @@ internal class Telemetry(
             return b.joinToString("") { "%02x".format(it.toInt() and 0xff) }
         }
 
+        /** 34.9.7: the outcome keys other than `failed` (which is by class). */
+        val OUTCOME_KEYS = setOf("moved", "cancelled", "paused", "ready", "not_ready")
+
         val FALLBACKS = TajweedObserver.FallbackReason.values().map { it.key }
         /** The head names a cohort's `tokens` may carry (the CTC heads). */
         val TOKEN_HEADS = ai.quranlab.tajweedformer.HeadId.CTC_HEADS.map { it.key }
@@ -649,17 +847,73 @@ internal class PromoCounts {
     val stall = LinkedHashMap<String, Int>()
     /** SDK 4.0: the attempts that stayed on the CPU engine, the accelerator slower: (accelerator, CPU) median chunk ms. */
     val slower = ArrayList<Pair<Double, Double>>()
+    /** SDK 4.0.5: the day's `live` object (attempts, the outcomes, held, latency_ms, seconds_after_swap). */
+    val live = LinkedHashMap<String, Any?>()
+    /** SDK 4.0.5: the prepares the device's lock or the app's leaving cut, by why ([Promo.NOT_NOW]). */
+    val notNow = LinkedHashMap<String, Int>()
+
+    /** Some `not_now` count is not 0. */
+    val hasNotNow: Boolean get() = notNow.values.any { it > 0 }
+
+    /** An entry the body carries something of: any count but `not_now`, or `not_now` while it is sent ([Promo.notNowOnWire]). */
+    val sendable: Boolean
+        get() = attempts != 0 || promoted != 0 || failovers != 0 || demoted != 0 || blankConfirmedOk != 0 || slower.isNotEmpty() ||
+            live.isNotEmpty() || listOf(failedAt, reasons, compileMs, speedup, causes, stall).any { h -> h.values.any { it != 0 } } ||
+            (hasNotNow && Promo.notNowOnWire)
+
+    /** How busy the entry is, for the body's 8 (`not_now` while it is sent). */
+    val busy: Int get() = attempts + failovers + blankConfirmedOk + (if (Promo.notNowOnWire) notNow.values.sum() else 0)
 }
 
 /** The `promotions` entry's closed key sets. */
 internal object Promo {
     const val MAX = 8
     val FAILED_AT = listOf("download", "compile", "warmup", "golden")
+    /** The 19 reasons in the server's order: the 14 of section 6, then the five of ACCEL_40 21.2 (`interrupted` is
+     *  Apple's; Android never counts it). */
     val REASONS = listOf("network", "storage", "verify", "compile_error", "compile_timeout", "load_error", "crash", "hang", "non_finite",
-        "golden_mismatch", "cpu_mismatch", "failover", "denylist", "other", "slower_than_cpu", "firmware", "dispatch")
+        "golden_mismatch", "cpu_mismatch", "failover", "denylist", "other", "slower_than_cpu", "firmware", "dispatch", "interrupted",
+        "not_attested")
 
     /** SDK 4.0: the accelerator passed the golden test and was slower than the CPU engine (the Apple SDK's name). */
     const val SLOWER_THAN_CPU = "slower_than_cpu"
+
+    /** SDK 4.0.5 (21.2, 21.6): the lease in force allows no accelerator program (an install that is not attested). */
+    const val NOT_ATTESTED = "not_attested"
+
+    /**
+     * The switch of [NOT_ATTESTED] on the wire: on since the server takes it (qlab-api, 2026-11-23). Off, the same
+     * state is counted as `denylist`, as 4.0.2 to 4.0.4 counted it.
+     */
+    @Volatile @JvmField var sendNotAttested: Boolean = true
+
+    /**
+     * SDK 4.0.5: a promotions entry's `live` goes out only from an SDK of 4.0.5 or later; the
+     * server refuses the whole delta that carries it from an earlier version (qlab-api takes it since 11-23 15:27Z).
+     * The day file keeps it in any case. Tests set it.
+     */
+    @Volatile @JvmField var sendLive: Boolean =
+        ai.quranlab.tajweedformer.ModelManifest.versionAtLeast(ai.quranlab.tajweedformer.SdkInfo.VERSION, "4.0.5")
+
+    /** The fields that name an entry: one with nothing else (a `live` object held back by [sendLive]) is not sent. */
+    val IDENTITY = setOf("backend", "revision", "build", "context")
+
+    /** SDK 4.0.5: `not_now`'s keys, in the order of the server's `p2` doubles 15 and 16 (append only). */
+    val NOT_NOW = ai.quranlab.tajweedformer.core.NotNowWatch.WHY
+
+    /** 21.7 item 5: the server takes `not_now` in bodies of SDK 4.0.5 and later only (an earlier version's body with it
+     *  is refused whole, 400 `body.promotions[<i>].not_now: from SDK 4.0.5`). */
+    const val NOT_NOW_FROM = "4.0.5"
+
+    /**
+     * 21.7 item 7: the switch of `not_now` on the wire: on since the server takes it (qlab-api 06b1315, live). Off: the
+     * cuts are counted and kept with the day, never sent (held across send points until it is on). Tests set it.
+     */
+    @Volatile @JvmField var sendNotNow: Boolean = true
+
+    /** `not_now` goes on the wire: [sendNotNow] on, in a body of [NOT_NOW_FROM] or later ([TelemetryPayload.sdkVersion]). */
+    val notNowOnWire: Boolean
+        get() = sendNotNow && ai.quranlab.tajweedformer.ModelManifest.versionAtLeast(TelemetryPayload.sdkVersion, NOT_NOW_FROM)
 
     /** The `slower_than_cpu` list's length at most, an entry and day. */
     const val MAX_SLOWER = 8
@@ -692,6 +946,24 @@ internal object Promo {
         if (c.slower.isNotEmpty()) o["slower_than_cpu"] = c.slower.take(MAX_SLOWER).map { (a, p) ->
             linkedMapOf("accelerator_ms" to ms(a), "cpu_ms" to ms(p))
         }
+        // SDK 4.0.5: only an object the server takes (a refused one would lose the whole delta)
+        if (c.live.isNotEmpty() && (store || (sendLive && ai.quranlab.tajweedformer.core.LiveDecide.liveProblem(c.live) == null))) o["live"] = liveCopy(c.live)
+        // SDK 4.0.5: `locked` then `background`, each left out when 0, the object when both are; on the
+        // wire only from a 4.0.5 body with the switch on, kept in the day file in any case
+        if (store || notNowOnWire) hist(c.notNow, NOT_NOW)?.let { o["not_now"] = it }
+        return o
+    }
+
+    /** The `live` object with its counts as whole numbers and its two maps copied (the day file reads every number as a
+     *  Double). */
+    @Suppress("UNCHECKED_CAST")
+    fun liveCopy(l: Map<String, Any?>): LinkedHashMap<String, Any?> {
+        val o = LinkedHashMap<String, Any?>()
+        for ((k, v) in l) o[k] = when {
+            k == "seconds_after_swap" -> (v as? Number)?.toDouble()
+            v is Map<*, *> -> LinkedHashMap<String, Any?>().also { m -> for ((x, y) in v) m[x as String] = (y as? Number)?.toLong() }
+            else -> (v as? Number)?.toLong()
+        }
         return o
     }
 
@@ -704,6 +976,8 @@ internal object Promo {
         c.blankConfirmedOk = n(o["blank_confirmed_ok"])
         h("failed_at", c.failedAt); h("reasons", c.reasons); h("compile_ms", c.compileMs); h("speedup", c.speedup)
         h("failover_causes", c.causes); h("failover_stall_ms", c.stall)
+        (o["live"] as? Map<String, Any?>)?.let { c.live.putAll(liveCopy(it)) }
+        h("not_now", c.notNow)
         (o["slower_than_cpu"] as? List<*>)?.forEach { x ->
             val m = x as? Map<*, *> ?: return@forEach
             val a = (m["accelerator_ms"] as? Double) ?: return@forEach
@@ -718,16 +992,145 @@ internal class DownloadCounts(var bytes: Long = 0, var success: Int = 0, var fai
                               /** Contract 24.8: the failed downloads by their telemetry reason (`network`, `http`, `hash_mismatch`,
                                *  `signature`, `storage`, `other`). */
                               val reasons: MutableMap<String, Int> = LinkedHashMap()) {
-    fun copy(): DownloadCounts = DownloadCounts(bytes, success, failed, resumed, LinkedHashMap(reasons))
+    // SDK 4.0.5: continuity, sent while [onWire], each left out when 0
+    /** `resumed_kb`: kB (1000 bytes, each download's own floored) of kept bytes the downloads used. */
+    var resumedKb = 0L
+    /** `resume_ms`: the start's resumes (one per process) by their time from the Client's creation to the first byte, in
+     *  the 9 counts of [RESUME_MS_BOUNDS]. */
+    val resumeMs = IntArray(RESUME_MS_BOUNDS.size + 1)
+    /** `continued`: downloads that went on after a break, by who carried them ([CONTINUED]). */
+    val continued = LinkedHashMap<String, Int>()
+    /** `handed`: downloads the platform's work carried while the app was away. */
+    var handed = 0
+    /** `restarted`: files that started over, by [RESTART_WHY]. */
+    val restarted = LinkedHashMap<String, Int>()
+
+    fun copy(): DownloadCounts = DownloadCounts(bytes, success, failed, resumed, LinkedHashMap(reasons)).also { it.addContinuity(this) }
 
     fun add(o: DownloadCounts) {
         bytes += o.bytes; success += o.success; failed += o.failed; resumed += o.resumed
         for ((k, v) in o.reasons) reasons[k] = (reasons[k] ?: 0) + v
+        addContinuity(o)
+    }
+
+    /** [o]'s continuity counts added to these. */
+    fun addContinuity(o: DownloadCounts) {
+        resumedKb += o.resumedKb
+        for (i in resumeMs.indices) resumeMs[i] += o.resumeMs[i]
+        for ((k, v) in o.continued) continued[k] = (continued[k] ?: 0) + v
+        handed += o.handed
+        for ((k, v) in o.restarted) restarted[k] = (restarted[k] ?: 0) + v
+    }
+
+    /**
+     * One download's end counted: under `continued` only when it went on after a break, and then its kept kB; its time to
+     * the first byte only with `continued.start` (so `resume_ms` never sums above it); keys of the server's lists only.
+     */
+    fun ended(e: TajweedObserver.DownloadEnded) {
+        val who = e.continued?.takeIf { it in CONTINUED }
+        if (who != null) {
+            continued[who] = (continued[who] ?: 0) + 1
+            resumedKb += maxOf(0L, e.resumedKb)
+            if (who == DownloadCarrier.START) e.resumeMs?.let { resumeMs[resumeBucket(it)]++ }
+        }
+        if (e.handed) handed++
+        for ((w, n) in e.restarted) if (w in RESTART_WHY && n > 0) restarted[w] = (restarted[w] ?: 0) + n
+    }
+
+    /** Some count of 38.8 is not 0. */
+    val hasContinuity: Boolean
+        get() = resumedKb > 0 || resumeMs.any { it > 0 } || continued.values.any { it > 0 } || handed > 0 || restarted.values.any { it > 0 }
+
+    /** Some count of the fields every SDK sends is not 0 (bytes, success, failed, resumed, failure reasons). */
+    val hasBase: Boolean get() = bytes != 0L || success != 0 || failed != 0 || resumed != 0 || reasons.values.any { it != 0 }
+
+    /** An entry the body carries: its base counts, or its continuity while that is sent. */
+    val sendable: Boolean get() = hasBase || (onWire && hasContinuity)
+
+    /** The continuity counts alone (held across a send point while they are not sent, [onWire]). */
+    fun continuityOnly(): DownloadCounts = DownloadCounts().also { it.addContinuity(this) }
+
+    /**
+     * The 38.8 fields into the entry [o] as the body sends them: each left out when 0, counts 0 to 10,000,000, and never a
+     * body the server refuses: `resume_ms` 9 counts that sum to no more than `continued.start` (the largest buckets give
+     * way), `continued` and `restarted` with their lists' keys only, `resumed_kb` only beside a `continued` count.
+     */
+    fun putContinuity(o: MutableMap<String, Any?>) {
+        fun cap(n: Long) = n.coerceIn(0, COUNT_MAX)
+        val cont = CONTINUED.mapNotNull { k -> cap((continued[k] ?: 0).toLong()).takeIf { it > 0 }?.let { k to it } }.toMap(LinkedHashMap())
+        val kb = cap(resumedKb)
+        if (kb > 0 && cont.isNotEmpty()) o["resumed_kb"] = kb
+        val ms = LongArray(resumeMs.size) { cap(resumeMs[it].toLong()) }
+        var over = ms.sum() - (cont[DownloadCarrier.START] ?: 0L)
+        var i = ms.size - 1
+        while (over > 0 && i >= 0) {
+            val t = minOf(over, ms[i])
+            ms[i] -= t
+            over -= t
+            i--
+        }
+        if (ms.any { it > 0 }) o["resume_ms"] = ms.toList()
+        if (cont.isNotEmpty()) o["continued"] = cont
+        cap(handed.toLong()).takeIf { it > 0 }?.let { o["handed"] = it }
+        val rs = RESTART_WHY.mapNotNull { k -> cap((restarted[k] ?: 0).toLong()).takeIf { it > 0 }?.let { k to it } }.toMap(LinkedHashMap())
+        if (rs.isNotEmpty()) o["restarted"] = rs
+    }
+
+    /** The 38.8 counts as the day file keeps them (the wire's names, all of them). */
+    fun storeContinuity(o: MutableMap<String, Any?>) {
+        o["resumed_kb"] = resumedKb
+        o["resume_ms"] = resumeMs.toList()
+        o["continued"] = LinkedHashMap(continued)
+        o["handed"] = handed
+        o["restarted"] = LinkedHashMap(restarted)
+    }
+
+    /** The 38.8 counts a day file keeps (a day of 4.0.4 has none); what is not a count of the lists' keys is read as 0. */
+    fun loadContinuity(o: Map<*, *>) {
+        fun count(v: Any?): Long = ((v as? Number)?.toDouble() ?: 0.0).let { if (it.isFinite()) it.toLong().coerceIn(0, Int.MAX_VALUE.toLong()) else 0L }
+        resumedKb = count(o["resumed_kb"])
+        (o["resume_ms"] as? List<*>)?.let { l -> for (i in resumeMs.indices) resumeMs[i] = count(l.getOrNull(i)).toInt() }
+        (o["continued"] as? Map<*, *>)?.forEach { (k, v) -> (k as? String)?.takeIf { it in CONTINUED }?.let { w -> count(v).toInt().takeIf { it > 0 }?.let { continued[w] = it } } }
+        handed = count(o["handed"]).toInt()
+        (o["restarted"] as? Map<*, *>)?.forEach { (k, v) -> (k as? String)?.takeIf { it in RESTART_WHY }?.let { w -> count(v).toInt().takeIf { it > 0 }?.let { restarted[w] = it } } }
     }
 
     companion object {
         /** The names of 24.8, in the server's order. */
         val FAILURE_REASONS = listOf("network", "http", "hash_mismatch", "signature", "storage", "other")
+
+        /** 38.8 `resume_ms`: the upper bounds (ms, exclusive) of its first 8 counts; the 9th is over the last. */
+        val RESUME_MS_BOUNDS = listOf(250L, 500L, 1000L, 2000L, 5000L, 10000L, 30000L, 60000L)
+
+        /** 38.8 `continued`'s keys, in the server's order. */
+        val CONTINUED: List<String> = DownloadCarrier.KEYS
+
+        /** 38.8 `restarted`'s keys (38.6's reasons), in the server's order. */
+        val RESTART_WHY: List<String> = Restart.WHY
+
+        /** PLATFORM_CLIENT 6: a count's bound. */
+        const val COUNT_MAX = 10_000_000L
+
+        /**
+         * The switch of 38.8's five fields on the wire: on since the server takes them (qlab-api 7f02471, 2026-11-23
+         * 15:27Z). Off: counted and kept with the day, never sent (held across send points until it is on).
+         */
+        @Volatile @JvmField var sendContinuity: Boolean = true
+
+        /** 38.9: the server takes the five fields in the bodies of SDK 4.0.5 and later only (an earlier version's body
+         *  with one is refused whole). */
+        const val FROM_SDK = "4.0.5"
+
+        /** The fields go on the wire: [sendContinuity] on, in a body of [FROM_SDK] or later ([TelemetryPayload.sdkVersion]).
+         *  Otherwise they are counted and held with the day, as with the switch off, until both hold. */
+        val onWire: Boolean
+            get() = sendContinuity && ai.quranlab.tajweedformer.ModelManifest.versionAtLeast(TelemetryPayload.sdkVersion, FROM_SDK)
+
+        /** The `resume_ms` count of [ms]: under 250, 500, 1000, 2000, 5000, 10000, 30000, 60000 ms, and over. */
+        fun resumeBucket(ms: Long): Int {
+            for (i in RESUME_MS_BOUNDS.indices) if (ms < RESUME_MS_BOUNDS[i]) return i
+            return RESUME_MS_BOUNDS.size
+        }
     }
 }
 
@@ -804,6 +1207,22 @@ internal class DayAggregate {
     val hosts = LinkedHashMap<String, HostCounts>()
     /** 34.6: the hosts counted today (at most [PerHostCounts.MAX_HOSTS]), kept across the day's deltas. */
     val dayHosts = LinkedHashSet<String>()
+    /** 34.9.4: the hosts whose entry the install sealed today (`day_first` 0 from then on), kept across the deltas. */
+    val sealedHosts = LinkedHashSet<String>()
+    /** 34.9.7 item 4: today's distinct (from, to, why), at most 32. */
+    val dayMoves = LinkedHashSet<String>()
+    /** 34.9.3 item 5: today's sends after a download. */
+    var dlSends = 0
+    /** 37.4: the API counts per (host, route) since the last send point (`host route`), in the order first counted. */
+    val api = LinkedHashMap<String, ApiEntry>()
+    /** 37.4: today's (host, route) pairs (at most 12) and each one's distinct (to, why) (at most 4), across the deltas. */
+    val dayApi = LinkedHashSet<String>()
+    val dayApiMoves = LinkedHashMap<String, LinkedHashSet<String>>()
+    /** 37.3 item 7: the routes whose entry was sealed today (`day_first` 0 from then on). */
+    val sealedRoutes = LinkedHashSet<String>()
+    /** 37.5: the time to a ready model since the last send point, and whether today's first `ready` was sealed. */
+    var ready: ReadyCounts? = null
+    var readySealed = false
     /** SDK 4.0: [ayahs] and [coverage] are the MEASURED ayahs (17.1); the app's fallback and 17.8, 17.9 are here. */
     val m40 = Measured40()
 
@@ -812,23 +1231,50 @@ internal class DayAggregate {
     fun promotion(k: PromoKey): PromoCounts = promotions.getOrPut(k) { PromoCounts() }
 
     /** Nothing to send (the day's rule names alone are not something to send, nor host counts that are not sent). */
-    fun isEmpty(): Boolean = cohorts.isEmpty() && downloads.isEmpty() && coverage.all { it == 0 } && launches == 0 && ayahs == 0 &&
-        words == 0 && ruleChecks.isEmpty() && shareAsked == 0 && shareYes == 0 && shareNo == 0 && promotions.isEmpty() && m40.isEmpty() &&
-        (hosts.isEmpty() || !PerHostCounts.send)
+    fun isEmpty(): Boolean = emptyBesideApi() && (!ApiCounts.send || (api.isEmpty() && ready?.isEmpty != false))
+
+    /** Nothing of PLATFORM_CLIENT 6, no hosts: what is left is section 37's `api` and `ready`. */
+    private fun emptyBesideApi(): Boolean = cohorts.isEmpty() && downloads.values.none { it.sendable } && coverage.all { it == 0 } && launches == 0 &&
+        ayahs == 0 && words == 0 && ruleChecks.isEmpty() && shareAsked == 0 && shareYes == 0 && shareNo == 0 && promotions.values.none { it.sendable } &&
+        m40.isEmpty() && (hosts.isEmpty() || !PerHostCounts.send)
+
+    /**
+     * 37.4: the delta's only content would be `api` entries of the `events` route, none with a
+     * failure. Each send is itself an events request, counted in the next delta, so without this an idle install would
+     * post at every send point, forever.
+     */
+    fun idle(): Boolean = ApiCounts.send && api.isNotEmpty() && ready?.isEmpty != false && emptyBesideApi() &&
+        api.all { (k, e) -> k.substringAfter(' ') == "events" && e.fail.isEmpty() }
 
     /** At a send point: the day's hosts stay with the day (the cap of 8 is a day's); their counts too while they are not
      *  sent ([PerHostCounts.send] off), else they start again from zero like every count. */
     fun carryHosts(to: DayAggregate) {
         to.dayHosts.addAll(dayHosts)
+        to.sealedHosts.addAll(sealedHosts)
+        to.dayMoves.addAll(dayMoves)
+        to.dlSends = dlSends
         if (!PerHostCounts.send) to.hosts.putAll(hosts)
+        to.dayApi.addAll(dayApi)
+        dayApiMoves.forEach { (k, v) -> to.dayApiMoves[k] = LinkedHashSet(v) }
+        to.sealedRoutes.addAll(sealedRoutes)
+        to.readySealed = readySealed
+        // held (not sent): they stay to be sent once the switch is on
+        if (!ApiCounts.send) {
+            to.api.putAll(api)
+            to.ready = ready
+        }
+        // 38.8 (SDK 4.0.5): a download's continuity counts too, under their entry's key
+        if (!DownloadCounts.onWire) for ((k, d) in downloads) if (d.hasContinuity) to.downloads[k] = d.continuityOnly()
+        // 21.7 item 7 (SDK 4.0.5): the cuts while `not_now` is not sent, under their entry's key
+        if (!Promo.notNowOnWire) for ((k, c) in promotions) if (c.hasNotNow) to.promotion(k).notNow.putAll(c.notNow)
     }
 
     /** The on-disk form (the payload's fields plus the cohort keys). */
     fun toStore(): Map<String, Any?> = linkedMapOf(
         "cohorts" to cohorts.map { (k, c) -> TelemetryPayload.cohortJson(k, c, store = true) },
         "coverage" to coverage.withIndex().filter { it.value > 0 }.associate { it.index.toString() to it.value },
-        "downloads" to downloads.map { (k, d) -> linkedMapOf("revision" to k.revision, "build" to k.build, "profile" to k.profile, "bytes" to d.bytes,
-            "success" to d.success, "failed" to d.failed, "resumed" to d.resumed, "failure_reasons" to d.reasons) },
+        "downloads" to downloads.map { (k, d) -> linkedMapOf<String, Any?>("revision" to k.revision, "build" to k.build, "profile" to k.profile, "bytes" to d.bytes,
+            "success" to d.success, "failed" to d.failed, "resumed" to d.resumed, "failure_reasons" to d.reasons).also { d.storeContinuity(it) } },
         "launches" to launches, "ayahs" to ayahs, "words" to words, "rule_checks" to ruleChecks, "rule_flags" to ruleFlags,
         "share" to linkedMapOf("asked" to shareAsked, "yes" to shareYes, "no" to shareNo),
         "promotions" to promotions.map { (k, c) -> Promo.json(k, c, store = true) },
@@ -836,6 +1282,15 @@ internal class DayAggregate {
         "m40" to m40.toStore(),
         "hosts" to hosts.map { (h, c) -> c.toStore(h) },
         "day_hosts" to dayHosts.toList(),
+        "sealed_hosts" to sealedHosts.toList(),
+        "day_moves" to dayMoves.toList(),
+        "dl_sends" to dlSends,
+        "api" to api.map { (k, e) -> e.toStore(k) },
+        "day_api" to dayApi.toList(),
+        "day_api_moves" to dayApiMoves.mapValues { it.value.toList() },
+        "sealed_routes" to sealedRoutes.toList(),
+        "ready" to ready?.toStore(),
+        "ready_sealed" to readySealed,
     )
 
     companion object {
@@ -872,7 +1327,7 @@ internal class DayAggregate {
                     (o["bytes"] as? Double)?.toLong() ?: 0, (o["success"] as? Double)?.toInt() ?: 0,
                     (o["failed"] as? Double)?.toInt() ?: 0, (o["resumed"] as? Double)?.toInt() ?: 0,
                     (o["failure_reasons"] as? Map<String, Any?>)?.entries?.mapNotNull { (k, v) -> (v as? Double)?.toInt()?.let { k to it } }
-                        ?.toMap(LinkedHashMap()) ?: LinkedHashMap())
+                        ?.toMap(LinkedHashMap()) ?: LinkedHashMap()).also { it.loadContinuity(o) }
             }
             fun n(v: Any?) = (v as? Double)?.toInt() ?: 0
             a.launches = n(m["launches"]); a.ayahs = n(m["ayahs"]); a.words = n(m["words"])
@@ -886,6 +1341,18 @@ internal class DayAggregate {
             (m["hosts"] as? List<Any?>)?.forEach { x -> (x as? Map<*, *>)?.let { HostCounts.fromStore(it) }?.let { (h, c) -> a.hosts[h] = c } }
             (m["day_hosts"] as? List<Any?>)?.forEach { h -> (h as? String)?.let { a.dayHosts.add(it) } }
             a.dayHosts.addAll(a.hosts.keys)
+            // 34.9 (SDK 4.0.5; a day stored before has none)
+            (m["sealed_hosts"] as? List<Any?>)?.forEach { h -> (h as? String)?.let { a.sealedHosts.add(it) } }
+            (m["day_moves"] as? List<Any?>)?.forEach { h -> (h as? String)?.let { a.dayMoves.add(it) } }
+            a.dlSends = n(m["dl_sends"])
+            // 37 (SDK 4.0.5)
+            (m["api"] as? List<Any?>)?.forEach { x -> (x as? Map<*, *>)?.let { ApiEntry.fromStore(it) }?.let { (k, e) -> a.api[k] = e } }
+            (m["day_api"] as? List<Any?>)?.forEach { k -> (k as? String)?.let { a.dayApi.add(it) } }
+            a.dayApi.addAll(a.api.keys)
+            (m["day_api_moves"] as? Map<String, Any?>)?.forEach { (k, v) -> a.dayApiMoves[k] = LinkedHashSet((v as? List<*>)?.mapNotNull { it as? String } ?: emptyList()) }
+            (m["sealed_routes"] as? List<Any?>)?.forEach { r -> (r as? String)?.let { a.sealedRoutes.add(it) } }
+            (m["ready"] as? Map<*, *>)?.let { a.ready = ReadyCounts.fromStore(it) }
+            a.readySealed = m["ready_sealed"] == true
             return a
         }
     }
@@ -940,6 +1407,10 @@ internal object Hist {
 /** The v2 body: closed schema, zero buckets left out ("missing buckets mean 0"), at most 32 KB. */
 internal object TelemetryPayload {
     const val MAX_BYTES = 32 * 1024
+
+    /** Every body's `sdk_version`: [SdkInfo.VERSION]. A test sets a later one to build the body that SDK builds (38.8's
+     *  fields go only in a body of 4.0.5 or later, [DownloadCounts.onWire]). */
+    @Volatile @JvmField var sdkVersion: String = SdkInfo.VERSION
     const val MAX_COHORTS = 16
     const val MAX_DOWNLOADS = 8
 
@@ -987,15 +1458,26 @@ internal object TelemetryPayload {
     }
 
     /** The v2 body of one delta; [reportId] (32 lower-case hex) is always sent. Null when nothing was counted. */
-    fun build(day: String, a: DayAggregate, ctx: TelemetryContext, reportId: String, metric: (String) -> Boolean = { true }): ByteArray? {
-        if (a.isEmpty()) return null
-        // the 16 largest cohorts by sessions; the rest merged into the 16th
-        val sorted = a.cohorts.entries.sortedByDescending { it.value.sessions }
-        val kept = sorted.take(MAX_COHORTS).map { it.key to Cohort().apply { merge(it.value) } }.toMutableList()
-        for (e in sorted.drop(MAX_COHORTS)) kept.last().second.merge(e.value)
-        val dl = a.downloads.entries.toList()
-        val dlKept = dl.take(MAX_DOWNLOADS).map { it.key to it.value.copy() }
-        for (e in dl.drop(MAX_DOWNLOADS)) dlKept.last().second.add(e.value)
+    /** 34.6, 34.9: the `hosts` entries, at most 8 in the order the hosts were first asked; `day_first` 1 for a host whose
+     *  entry was not sealed yet today (34.9.4). */
+    fun hostEntries(a: DayAggregate): List<Map<String, Any?>> = a.hosts.entries.take(PerHostCounts.MAX_HOSTS).map { (h, c) ->
+        val m = LinkedHashMap(c.json(h))
+        if (PerHostCounts.sendFailProto) m["day_first"] = if (h in a.sealedHosts) 0 else 1
+        m
+    }
+
+    /** 37.4: the `api` entries, at most 12; `day_first` 1 in the first entry of a route not sealed yet today (37.3 item 7). */
+    fun apiEntries(a: DayAggregate): List<Map<String, Any?>> {
+        val firsts = HashSet<String>()
+        return a.api.entries.take(ApiCounts.MAX_PAIRS).map { (k, e) ->
+            val host = k.substringBefore(' ')
+            val route = k.substringAfter(' ')
+            e.json(host, route, dayFirst = route !in a.sealedRoutes && firsts.add(route))
+        }
+    }
+
+    /** The head of every v2 body: `v`, `day`, `product`, `platform`, `sdk_version`, `app_version`, `device`. */
+    private fun head(day: String, ctx: TelemetryContext): LinkedHashMap<String, Any?> {
         val dev = LinkedHashMap<String, Any?>()
         dev["class"] = ctx.device.deviceClass
         ctx.device.soc?.let { dev["soc"] = it }
@@ -1006,9 +1488,33 @@ internal object TelemetryPayload {
         b["day"] = day
         b["product"] = ctx.product
         b["platform"] = ctx.app.platform
-        b["sdk_version"] = SdkInfo.VERSION
+        b["sdk_version"] = sdkVersion
         b["app_version"] = ctx.app.version
         b["device"] = dev
+        return b
+    }
+
+    /** 34.9.2 item 2: the body of a send after a download: the v2 head, `cohorts: []`, `report_id`, `hosts`, nothing else. */
+    fun hostsOnly(day: String, a: DayAggregate, ctx: TelemetryContext, reportId: String): ByteArray? {
+        if (a.hosts.isEmpty()) return null
+        val b = head(day, ctx)
+        b["cohorts"] = emptyList<Any?>()
+        b["report_id"] = reportId
+        b["hosts"] = hostEntries(a)
+        return Json.write(b).toByteArray(Charsets.UTF_8)
+    }
+
+    fun build(day: String, a: DayAggregate, ctx: TelemetryContext, reportId: String, metric: (String) -> Boolean = { true }): ByteArray? {
+        if (a.isEmpty()) return null
+        // the 16 largest cohorts by sessions; the rest merged into the 16th
+        val sorted = a.cohorts.entries.sortedByDescending { it.value.sessions }
+        val kept = sorted.take(MAX_COHORTS).map { it.key to Cohort().apply { merge(it.value) } }.toMutableList()
+        for (e in sorted.drop(MAX_COHORTS)) kept.last().second.merge(e.value)
+        // 38.8: an entry that holds only counts not sent ([DownloadCounts.onWire]) is not one of the body's
+        val dl = a.downloads.entries.filter { it.value.sendable }
+        val dlKept = dl.take(MAX_DOWNLOADS).map { it.key to it.value.copy() }
+        for (e in dl.drop(MAX_DOWNLOADS)) dlKept.last().second.add(e.value)
+        val b = head(day, ctx)
         b["cohorts"] = kept.map { cohortJson(it.first, it.second) }
         // SDK 4.0 (17.1): `coverage` is not sent; `surah_ayahs` carries the measured ayahs per surah
         val cov = a.coverage.withIndex().filter { it.index in 1..114 && it.value > 0 }.associate { it.index.toString() to minOf(it.value, 1_000_000) }
@@ -1024,6 +1530,8 @@ internal object TelemetryPayload {
             // 24.8: the failed ones by reason, zero reasons left out
             val reasons = DownloadCounts.FAILURE_REASONS.mapNotNull { r -> d.reasons[r]?.takeIf { it > 0 }?.let { r to cap(it) } }
             if (reasons.isNotEmpty()) o["failure_reasons"] = reasons.toMap(LinkedHashMap())
+            // 38.8 (SDK 4.0.5): resumed_kb, resume_ms, continued, handed, restarted
+            if (DownloadCounts.onWire) d.putContinuity(o)
             o
         }
         // 2.0.1: the delta's id and counters, each left out when zero
@@ -1047,11 +1555,16 @@ internal object TelemetryPayload {
         a.m40.putInto(b, reported, metric)
         if (reported.isNotEmpty()) b["reported"] = reported
         // the accelerator's promotions and failovers: at most 8 entries, the busiest kept
-        val promos = a.promotions.entries.sortedByDescending { it.value.attempts + it.value.failovers + it.value.blankConfirmedOk }.take(Promo.MAX)
-            .map { (k, c) -> Promo.json(k, c) }.filter { it.size > 3 }
+        val promos = a.promotions.entries.filter { it.value.sendable }.sortedByDescending { it.value.busy }.take(Promo.MAX)
+            .map { (k, c) -> Promo.json(k, c) }.filter { e -> e.keys.any { it !in Promo.IDENTITY } }
         if (promos.isNotEmpty()) b["promotions"] = promos
         // 34.6: the counts per `models` host, at most 8, in the order they were first asked
-        if (PerHostCounts.send && a.hosts.isNotEmpty()) b["hosts"] = a.hosts.entries.take(PerHostCounts.MAX_HOSTS).map { (h, c) -> c.json(h) }
+        if (PerHostCounts.send && a.hosts.isNotEmpty()) b["hosts"] = hostEntries(a)
+        // 37.4, 37.5 (SDK 4.0.5): the API requests and the time to a ready model, never in a send after a download
+        if (ApiCounts.send) {
+            if (a.api.isNotEmpty()) b["api"] = apiEntries(a)
+            a.ready?.takeIf { !it.isEmpty }?.let { r -> b["ready"] = r.json(dayFirst = !a.readySealed) }
+        }
         var bytes = Json.write(b).toByteArray(Charsets.UTF_8)
         // over the cap (never seen in practice): the histograms of quality go first, then cohorts
         if (bytes.size > MAX_BYTES) {

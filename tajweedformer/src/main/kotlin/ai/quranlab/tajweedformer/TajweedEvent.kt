@@ -44,8 +44,11 @@ public sealed class TajweedEvent {
     public class Resumed internal constructor() : TajweedEvent()
 
     /**
-     * The Backend of this take changed: the accelerator failed and the CPU engine took over from chunk [fromChunk]
-     * on. The chunks from [fromChunk] may be delivered again; `decoded.settled` may drop back once.
+     * The backend of the take changed; the chunks from [fromChunk] on come from it ([backend]); replace what you kept
+     * for them. After a failover (the accelerator failed and the CPU engine took over) they come again, with the same
+     * `index`, and `decoded.settled` may drop back once. After a live promotion (SDK 4.0.5: a take that started on the
+     * CPU engine moved to the NPU at a pause once the NPU's build was ready) none of them had been handed out, so
+     * nothing is replaced and nothing comes again.
      */
     public class BackendChanged internal constructor(
         public val backend: TajweedBackend,

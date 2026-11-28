@@ -52,9 +52,10 @@ tasks.withType<Test>().configureEach {
         System.getenv(k)?.let { systemProperty(k, it) }
     }
     // bounded before it starts: one test JVM of at most 2 GB (maxHeapSize below), at most 4 workers on a shared
-    // machine (the engine tests run one stream per process anyway), and a wall-clock limit for the whole task
+    // machine (the engine tests run one stream per process anyway), and a wall-clock limit for the whole task: the
+    // suite took 17 to 29 minutes on CI's heavy runner and 23 to 34 on infra under its memory caps (11-23), so 55
     maxParallelForks = 1
-    timeout.set(Duration.ofMinutes(30))
+    timeout.set(Duration.ofMinutes(55))
     // recitation sharing's codec tests: libtajweedformer_opus for this machine
     // (scripts/opus/build_opus_host.sh; TAJWEEDFORMER_OPUS_LIBRARY names another build)
     val opusLib = System.getenv("TAJWEEDFORMER_OPUS_LIBRARY")

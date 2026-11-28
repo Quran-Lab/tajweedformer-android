@@ -132,14 +132,21 @@ class TajweedClientTest : OpenChecked() {
             assertEquals(listOf("api", "models", "lastFailover"), e.keys.toList())
             for (k in listOf("api", "models")) assertTrue("$k: ${e[k]}", (e[k] as String).let { "/" !in it && "?" !in it })
             (e["lastFailover"] as? Map<*, *>)?.let { f ->
-                assertEquals(listOf("role", "from", "to", "reason", "status", "at"), f.keys.toList())
+                // SDK 4.0.5 (ATTEST_40 40.5 item 3): `check` last, the first host's check for `invalid_answer`, else null
+                assertEquals(listOf("role", "from", "to", "reason", "status", "at", "check"), f.keys.toList())
                 assertTrue(f["role"] in setOf("api", "models"))
                 assertTrue(f["reason"] in setOf("network", "timeout", "http", "redirect", "invalid_answer"))
+                if (f["reason"] != "invalid_answer") assertNull(f["check"])
             }
         }
         (full["protected"] as? Map<*, *>)?.let { p ->
             assertEquals("protected is last but for 4.0.1's endpoints", "protected", full.keys.filter { it != "endpoints" }.last())
-            assertEquals(listOf("keyStore", "lease", "leaseExpires", "leaseClass", "refreshAfter", "graceUntil", "core"), p.keys.toList())
+            // SDK 4.0.5 (DIAGNOSIS_40 25.4): `attestation` and `lastFailure` after `core`
+            assertEquals(listOf("keyStore", "lease", "leaseExpires", "leaseClass", "refreshAfter", "graceUntil", "core", "attestation", "lastFailure"),
+                p.keys.toList())
+            val a = p["attestation"] as Map<*, *>
+            assertEquals(listOf("state", "why", "failures", "nextTry"), a.keys.toList())
+            assertTrue(a["state"] in setOf("attested", "pending", "unattested", "none"))
             assertTrue(p["keyStore"] == null || p["keyStore"] in setOf("strongbox", "tee", "software"))
             assertTrue(p["lease"] in setOf("valid", "grace", "expired", "stopped", "none"))
             assertTrue(p["leaseClass"] == null || p["leaseClass"] in setOf("attested", "standard"))
