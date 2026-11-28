@@ -2,6 +2,7 @@ package ai.quranlab.tajweedformer.cloud
 
 import ai.quranlab.tajweedformer.Json
 import ai.quranlab.tajweedformer.SdkInfo
+import ai.quranlab.tajweedformer.core.Attest40
 import java.io.IOException
 import java.net.URLEncoder
 
@@ -33,6 +34,16 @@ internal class QuranLabApi(
     /** Sees every answer of every route (the refusals that stop a model, SPEC 15.3, are remembered there). */
     private val observe: (HttpResponse) -> Unit = {},
 ) {
+    /** SDK 4.0.5: where each request's counts go (the Client's telemetry); null: nowhere. */
+    @Volatile var meter: ApiMeter? = null
+
+    /** 37.3 item 2 `offline`: whether the device has no network now. */
+    @Volatile var offline: () -> Boolean = { false }
+
+    /** Contract 28.12 (SDK 4.0.5): the SDK's own transport, whose connects a request races across the `api` hosts; a
+     *  test's stand-in transport is asked one host at a time. */
+    private val connects: UrlConnectionTransport? = transport as? UrlConnectionTransport
+
     /** Every request goes through here: the system's refusal of the network is an IOException like no connection. */
     private val http = HttpTransport { r ->
         ai.quranlab.tajweedformer.permitted { transport.send(r) }.also { a -> try { observe(a) } catch (_: Exception) {} }
@@ -69,20 +80,70 @@ internal class QuranLabApi(
             return HttpResponse(held.status, held.headers + ("retry-after" to leftS.toString()), held.body).also { r ->
                 r.hostRole = ROLE
                 r.fallback = false
+                r.held = true
             }
         }
-        val got = endpoints.request(endpoints.api, stage) { _, origin ->
+        // 37 (SDK 4.0.5): each request to a host, counted when it ends, and the move to the next host after one that was
+        // unreachable
+        val apiRoute = ApiRoutes.of(method, path)
+        var left: Pair<String, String>? = null
+        // 28.12: the hosts whose own request code was run (an answer, or a connect that failed), for the move below
+        val answered = HashSet<String>()
+        // 28.12: raced on the SDK's own transport; a body file goes out with its connect (fixed-length streaming), so not
+        val attempt = connects?.takeIf { it.hedged && bodyFile == null }?.let { t ->
+            { _: String, origin: String -> t.attempt(HttpRequest(method, origin + path, h, bytes, bodyFile)) }
+        }
+        val got = endpoints.request(endpoints.api, stage, attempt = attempt) { host, origin ->
+            answered += host
+            left?.let { (from, why) -> apiRoute?.let { rt -> quietly { meter?.apiMove(from, rt, host, why) } } }
+            left = null
+            val sent = System.nanoTime()
             val r = try {
                 http.send(HttpRequest(method, origin + path, h, bytes, bodyFile))
             } catch (e: IOException) {
                 // the system's refusal of the network, or a request the app's thread ended, is the same on every host
                 val ended = e is ai.quranlab.tajweedformer.NetworkNotPermitted || HttpAbort.current()?.aborted == true
+                if (apiRoute != null) {
+                    // a request the SDK or the app ended is in no class; a body cut after its status is `cut`
+                    val cls = when {
+                        HttpAbort.current()?.aborted == true -> null
+                        e is BodyCut -> "cut"
+                        else -> FailClass.noStatus(e, try { offline() } catch (_: Exception) { false })
+                    }
+                    quietly { meter?.api(host, apiRoute, ApiRequest(cls, null, null, null, null)) }
+                    if (cls != null && !ended) left = host to cls
+                }
                 if (ended) throw CloudException(null, "$method $path: ${e.message}", e, path).also { it.hostRole = ROLE; it.fallback = false }
-                return@request HostAnswer.unreachable(null, e, if (ErrorRules.timedOut(e)) "timeout" else "network", null)
+                val why = ErrorRules.noAnswerReason(e)
+                // 40.6: no answer, told by the platform error's class (and its errno when it has one)
+                return@request HostAnswer.unreachable(null, e, why, null, hop = Hop(why, null, ErrorRules.platformName(e), ErrorRules.errnoCode(e)))
             }
-            classify(r, check)
+            val a = classify(r, check)
+            if (apiRoute != null) {
+                // 37.3 item 2: the class by 28.3's reading; a 2xx the route refuses is `bad_body`
+                val cls = when {
+                    a.cls == AnswerClass.TAKEN -> null
+                    r.status in 200..299 -> "bad_body"
+                    else -> FailClass.ofStatus(r.status) ?: "http_3xx"
+                }
+                val t = r.timing
+                // 37.3 item 3: a redirect is refused at its status, never an answer read whole
+                val total = if (cls == "http_3xx") null else t?.totalMs ?: (System.nanoTime() - sent) / 1e6
+                quietly { meter?.api(host, apiRoute, ApiRequest(cls, total, t?.reused, t?.connectMs, FailClass.proto(t?.protocol))) }
+                // 37.3 item 6: a refusal and a 429 end the request on their host (no move)
+                if (a.cls == AnswerClass.UNREACHABLE && cls != null) left = host to cls
+            }
+            a
         }
         lastFallback.set(got.fallback)
+        // 28.12 item 9: a host still connecting when the request ended is one request of class `timeout`; a request that
+        // ended on another host while its first host had no answer is a move from it, why `timeout`
+        if (apiRoute != null) {
+            for (s in got.slower) quietly { meter?.api(s, apiRoute, ApiRequest("timeout", null, null, null, null)) }
+            val first = got.asked.firstOrNull()
+            val by = got.by
+            if (by != null && first != null && first != by && first !in answered) quietly { meter?.apiMove(first, apiRoute, by, "timeout") }
+        }
         val a = got.answer
         a.value?.let { r ->
             r.hostRole = ROLE
@@ -92,11 +153,36 @@ internal class QuranLabApi(
             return r
         }
         val e = a.failure!!
-        if (e is NotTaken) throw e.failure ?: e
+        if (e is NotTaken) {
+            val f = e.failure ?: e
+            // 40.5: a 2xx every host answered that failed its check is the request's failure, with the hosts it asked
+            if (f is CloudException) {
+                f.hostRole = ROLE
+                f.fallback = got.fallback
+                f.retryAfterMax = got.retryAfterMax
+            }
+            throw f
+        }
         throw CloudException(null, "$method $path: ${e.message}", e, path).also {
             it.hostRole = ROLE
             it.fallback = got.fallback
             it.retryAfterMax = got.retryAfterMax
+        }
+    }
+
+    private inline fun quietly(f: () -> Unit) = try { f() } catch (_: Exception) {}
+
+    /**
+     * Plan A2 (SDK 4.0.5): one `GET /v1/health` to the `api` role's first host, its answer read and ignored, so the
+     * connection (and its TLS) is open and in the platform's pool when the launch's first call goes out. Never counted
+     * (37.2: no route), never failed over, never retried.
+     */
+    fun preconnect() {
+        try {
+            endpoints.refresh()
+            val host = endpoints.api.order(endpoints.now()).first.firstOrNull() ?: return
+            http.send(HttpRequest("GET", endpoints.originOf(host) + "/v1/health"))
+        } catch (_: Exception) {
         }
     }
 
@@ -108,55 +194,73 @@ internal class QuranLabApi(
 
     /** One host's answer read by 28.3's table (18.4.7.1's). */
     private fun classify(r: HttpResponse, check: (HttpResponse) -> Unit): HostAnswer<HttpResponse> = when {
-        r.status == 429 -> HostAnswer.ends(AnswerClass.SLOW_DOWN, r)
+        r.status == 429 -> HostAnswer.ends(AnswerClass.SLOW_DOWN, r, hop = Hop("rate_limited", 429, null, serverError(r)))
         r.status in 200..299 || r.status == 304 -> try {
             check(r)
             HostAnswer.ends(AnswerClass.TAKEN, r)
         } catch (x: NotTaken) {
-            HostAnswer.unreachable(if (x.failure == null) r else null, x.failure?.let { x }, if (r.status == 304) "http" else "invalid_answer", r.status)
+            val why = if (r.status == 304) "http" else "invalid_answer"
+            HostAnswer.unreachable(if (x.failure == null) r else null, x.failure?.let { x }, why, r.status, check = x.check,
+                hop = Hop(why, r.status, null, x.check))
         }
-        r.status in 300..399 -> HostAnswer.unreachable(r, null, "redirect", r.status)
-        r.status in 400..499 && r.error.apiRefusal -> HostAnswer.ends(AnswerClass.REFUSED, r)
-        else -> HostAnswer.unreachable(r, null, "http", r.status, r.retryAfter)
+        r.status in 300..399 -> HostAnswer.unreachable(r, null, "redirect", r.status, hop = Hop("redirect", r.status))
+        r.status in 400..499 && r.error.apiRefusal -> HostAnswer.ends(AnswerClass.REFUSED, r,
+            hop = Hop(ErrorRules.reasonOf(r.status, r.error.code, r.error.reason), r.status, null, ErrorRules.serverCode(r.error)))
+        else -> HostAnswer.unreachable(r, null, "http", r.status, r.retryAfter, hop = Hop("http", r.status, null, serverError(r)))
     }
+
+    /** The server's `error` of an answer, when it is a token (40.6: a 5xx's `service_unavailable`); never a page's. */
+    private fun serverError(r: HttpResponse): String? = r.error.code.takeIf { !it.startsWith("http_") }
 
     // section 2
 
-    /** `GET /v1/attest/challenge` with the key: the challenge string. */
+    /** `GET /v1/attest/challenge` with the key: the challenge string. SDK 4.0.5 (40.4 item 3): only a challenge in the
+     *  strict form is taken; a 2xx with anything else makes that host unreachable ([checked]). */
     fun challenge(key: QuranLabKey): String =
-        call("GET", "/v1/attest/challenge", Credential.Key(key), check = has("challenge")).json()?.get("challenge") as? String
-            ?: throw CloudException(ApiError(200, "no_challenge"), "no challenge in the answer")
+        call("GET", "/v1/attest/challenge", Credential.Key(key), check = checked("/v1/attest/challenge") { Attest40.challenge(it.body) })
+            .json()!!["challenge"] as String
 
     /** `POST /v1/attest` unattested: `{"platform","bundle_id"}`. */
     fun attest(key: QuranLabKey, app: AppIdentity): AppToken =
-        AppToken.from(call("POST", "/v1/attest", Credential.Key(key), linkedMapOf("platform" to app.platform, "bundle_id" to app.bundleId), check = has("token")))
+        AppToken.from(call("POST", "/v1/attest", Credential.Key(key), linkedMapOf("platform" to app.platform, "bundle_id" to app.bundleId),
+            check = checked("/v1/attest") { Attest40.token(it.body, false) }))
 
     /** `POST /v1/attest` with a Play Integrity token: `{"platform":"android","bundle_id","challenge","integrity_token"}`. */
     fun attestPlayIntegrity(key: QuranLabKey, app: AppIdentity, challenge: String, integrityToken: String): AppToken =
         AppToken.from(call("POST", "/v1/attest", Credential.Key(key), linkedMapOf(
-            "platform" to app.platform, "bundle_id" to app.bundleId, "challenge" to challenge, "integrity_token" to integrityToken), check = has("token")))
+            "platform" to app.platform, "bundle_id" to app.bundleId, "challenge" to challenge, "integrity_token" to integrityToken),
+            check = checked("/v1/attest") { Attest40.token(it.body, false) }))
 
     // SDK 4.0: the protected model
 
-    /** `GET /v1/attest/challenge` with the app token: a challenge bound to the token's key (the lease's, 18.4.1). */
+    /** `GET /v1/attest/challenge` with the app token: a challenge bound to the token's key (the lease's, 18.4.1); the
+     *  strict form only (40.4 item 3). */
     fun challenge(token: String): String =
-        call("GET", "/v1/attest/challenge", Credential.Token(token), stage = "lease", check = has("challenge")).json()?.get("challenge") as? String
-            ?: throw CloudException(ApiError(200, "no_challenge"), "no challenge in the answer")
+        call("GET", "/v1/attest/challenge", Credential.Token(token), stage = "lease", check = checked("/v1/attest/challenge") { Attest40.challenge(it.body) })
+            .json()!!["challenge"] as String
 
     /**
      * `POST /v1/attest` with the install keys (18.4.3): `platform`, `bundle_id`, `challenge`, `install_key`,
      * `install_sign_key`, `install_sig`, `install_hw`, and on Android `key_attestation`, `previous_cert`,
-     * `integrity_token` when given. The raw answer: 200 carries `token` and `install_cert`.
+     * `integrity_token` when given. The raw answer: 200 carries `token` and `install_cert`. SDK 4.0.5 (40.4 item 3, 40.5):
+     * a 2xx is taken only with a token and a certificate that [cert] finds nothing wrong with (its form, its signature, its
+     * install hash: the check it fails, or null); one that fails makes that host unreachable, and the next host is asked.
      */
-    fun attestInstall(key: QuranLabKey, body: Map<String, Any?>): HttpResponse =
-        call("POST", "/v1/attest", Credential.Key(key), body, expectOk = false, check = has("token"))
+    fun attestInstall(key: QuranLabKey, body: Map<String, Any?>, cert: (String) -> String? = { null }): HttpResponse =
+        call("POST", "/v1/attest", Credential.Key(key), body, expectOk = false, check = checked("/v1/attest") { a ->
+            val keys = body.containsKey("install_key")
+            Attest40.token(a.body, keys) ?: if (keys) cert(a.json()!!["install_cert"] as String) else null
+        })
 
     /**
      * `POST /v1/model-key` (18.4.4): the raw answer, a lease (200) or a refusal of 18.4.10. [accept] takes a 200 (a lease
-     * the Core accepts, 28.3) or throws [NotTaken] for one that is not, which makes that host unreachable.
+     * the Core accepts, 28.3) or throws [NotTaken] for one that is not, which makes that host unreachable. SDK 4.0.5
+     *: the SDK's version in the query (`?sdk=4.0.5`), which the server reads first for its strict
+     * decision.
      */
     fun modelKey(token: String, body: Map<String, Any?>, accept: (HttpResponse) -> Unit = JSON): HttpResponse =
-        call("POST", "/v1/model-key", Credential.Token(token), body, expectOk = false, check = { r -> if (r.status != 200) throw NotTaken() else accept(r) })
+        call("POST", "/v1/model-key?sdk=${enc(SdkInfo.VERSION)}", Credential.Token(token), body, expectOk = false,
+            check = { r -> if (r.status == 304) throw NotTaken() else accept(r) })
 
     // section 3
 
@@ -273,6 +377,21 @@ internal class QuranLabApi(
 
         /** Taken: a 2xx whose JSON object carries the string [field] (a challenge, a token). */
         fun has(field: String): (HttpResponse) -> Unit = { r -> if (r.status == 304 || r.json()?.get(field) !is String) throw NotTaken() }
+
+        /**
+         * SDK 4.0.5: taken only a 2xx [first] finds nothing wrong with (it names the check the answer fails,
+         * or null); one that fails makes the host unreachable, and when every host's did, the request fails with the first
+         * host's: a [CloudException] whose code is the check, at its status ([invalid]).
+         */
+        fun checked(path: String, first: (HttpResponse) -> String?): (HttpResponse) -> Unit = { r ->
+            if (r.status == 304) throw NotTaken()
+            first(r)?.let { c -> throw invalid(r, c, path) }
+        }
+
+        /** The answer [r] of [path] failed the check [check] (40.5): the host was unreachable, and this is the request's
+         *  failure when it was the first host's. */
+        fun invalid(r: HttpResponse, check: String, path: String): NotTaken =
+            NotTaken(CloudException(ApiError(r.status, check), "$path: the answer failed the check $check", path = path).also { it.check = check }, check)
 
         private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
     }

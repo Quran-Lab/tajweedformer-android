@@ -39,6 +39,10 @@ internal class ModelStore @JvmOverloads constructor(
     private val endpoints: ai.quranlab.tajweedformer.cloud.Endpoints? = null,
     /** The verdicts of the manifest's check, remembered for the exact bytes that passed it (4.0.1); null: always in full. */
     private val verdicts: ManifestVerdicts? = null,
+    /** SDK 4.0.5: what a CPU-set download's split file is told at its start; null: no split. */
+    private val split: (() -> SplitPlan?)? = null,
+    /** SDK 4.0.5: a download of model files ended, failed or not (the send after a download). */
+    private val ended: ((failed: Boolean) -> Unit)? = null,
 ) {
     /** The folder the build's manifest and files come from: the lease answer's `base` (18.4.5); [baseUrl] at first. */
     @Volatile var filesBase: String = baseUrl
@@ -76,7 +80,8 @@ internal class ModelStore @JvmOverloads constructor(
         }
         if ((refresh || !local.isFile) && filesBase.isNotEmpty()) {
             try {
-                // 28.3: a manifest that does not verify is no answer of its host, and the next model host is asked
+                // 28.3: a manifest that does not verify is no answer of its host, and the next model host is asked; from
+                // 4.0.5 the build's own manifest that this SDK cannot run is its host's answer (the erratum)
                 var got: Pair<ModelManifest, String>? = null
                 val bytes = fetchBytes(ModelManifest.FILE_NAME) { b ->
                     got = try { accept(b) } catch (x: TajweedError) { throw x.ofManifest("manifest") }
@@ -135,16 +140,50 @@ internal class ModelStore @JvmOverloads constructor(
     }
 
     /**
+     * SDK 4.0.5: the verified manifest's bytes for a lease asked beside a resume: the device's copy
+     * (the owed record's build), and the folder the files come from unchanged until the answer is read (38.6).
+     */
+    fun manifestKept(keyId: String): ByteArray {
+        val m = manifest()
+        if (m.encryption?.keyId != keyId) {
+            throw RecognizerException.ManifestInvalid("the manifest's key id is not the one the config named for build ${m.build}")
+        }
+        return manifestBytes()
+    }
+
+    /** Files dropped before the next download's requests, by why (38.6), counted into that download's `restarted`. */
+    private val restartsAhead = LinkedHashMap<String, Int>()
+
+    fun restartedAhead(why: String, n: Int) {
+        if (n > 0) synchronized(restartsAhead) { restartsAhead[why] = (restartsAhead[why] ?: 0) + n }
+    }
+
+    /**
      * A small file whole (the manifest), which [accept] takes or throws for. It is asked once (SPEC 16.2): the retry rule
      * is for the files it lists. SDK 4.0.1: one request through the `models` hosts, the base's own
      * host first when it is not one of them; a host that does not answer, fails (5xx), redirects, answers a page that is not
      * its own or a file [accept] refuses was unreachable, and the next is asked at once. A refusal or a 429 ends it there.
+     * SDK 4.0.5 (the 28.3 erratum): so does the build's own manifest that this SDK cannot run ([buildsOwnAnswer]).
      */
     private fun fetchBytes(path: String, accept: (ByteArray) -> Unit): ByteArray {
         val hosts = ModelHosts.of(filesBase, endpoints)
         val e = endpoints
         if (hosts.fixed || e == null) return fetchOnce(filesBase + path, path).also(accept)
-        val got = e.request<Any>(e.models, fileStage(path), first = hosts.baseHost) { host, origin ->
+        // 28.12 (SDK 4.0.5): the hosts' connects are raced, each attempt with the headers the request will send
+        val connects = transport as? UrlConnectionTransport
+        val attempt = connects?.takeIf { it.hedged }?.let { t ->
+            { host: String, origin: String ->
+                // a path held on this host (28.11 item 2) is answered without a connection: asked at once (null)
+                if (e.holds?.held(ai.quranlab.tajweedformer.cloud.RouteHolds.modelKey(host, hosts.path + path)) != null) null else {
+                    val url = origin + hosts.path + path
+                    val h = HashMap<String, String>()
+                    headers?.headers(url)?.let { h.putAll(it) }
+                    h.putAll(MANIFEST_HEADERS)
+                    t.attempt(url, h)
+                }
+            }
+        }
+        val got = e.request<Any>(e.models, fileStage(path), first = hosts.baseHost, attempt = attempt) { host, origin ->
             // 34.6: the request counts for its host; a manifest taken is one of the host's files
             var from: String? = null
             // 28.7: whether a request went to this host (a path held there, 28.11 item 2, is answered without one)
@@ -158,8 +197,15 @@ internal class ModelStore @JvmOverloads constructor(
                     from?.let { h -> try { e.meter?.file(h) } catch (_: Exception) {} }
                     HostAnswer.ends(AnswerClass.TAKEN, bytes)
                 } catch (x: TajweedError) {
-                    tap?.unreachable()
-                    HostAnswer.unreachable(null, x, "invalid_answer", 200)
+                    if (buildsOwnAnswer(x)) {
+                        // 28.3 erratum (SDK 4.0.5): the build's own manifest, the same bytes on every host, that this SDK
+                        // cannot run is this host's answer, taken as its file (34.6); no other host is asked
+                        from?.let { h -> try { e.meter?.file(h) } catch (_: Exception) {} }
+                        HostAnswer.ends(AnswerClass.TAKEN, x)
+                    } else {
+                        tap?.unreachable()
+                        HostAnswer.unreachable(null, x, "invalid_answer", 200)
+                    }
                 }
             } catch (x: RecognizerException.DownloadFailed) {
                 // the system's refusal of the network is the same on every host
@@ -176,16 +222,30 @@ internal class ModelStore @JvmOverloads constructor(
                 HostAnswer.ends(if (x is RecognizerException.ModelLimit) AnswerClass.SLOW_DOWN else AnswerClass.REFUSED, x, asked())
             }
         }
+        // 28.12 item 9: a host still connecting when the request ended is one request of its host, class `timeout`
+        for (s in got.slower) try { e.tap(s, hosts.path + path)?.noAnswer(ai.quranlab.tajweedformer.cloud.ConnectTimeout(0), cancelled = false) } catch (_: Exception) {}
         val v = got.answer.value
         if (v is ByteArray) return v
         val x = (v as? TajweedError) ?: (got.answer.failure as TajweedError)
         throw x.via("models", got.fallback)
     }
 
+    /**
+     * SDK 4.0.5: [x], [accept]'s refusal of a manifest, is the host's answer
+     * and not an unreachable host: the bytes are the build the config named (their SHA-256 starts with [expectBuild],
+     * checked first), signed (the verifier requires it, and checks the signature before the version), and only the
+     * check that this SDK can run them failed (`model_incompatible`: a build for SDK 2.x, a newer `min_sdk_version`, an
+     * engine format this SDK does not read). Every host serves the same bytes, so asking another changes nothing.
+     * Tried before (Android 4.0.1 to 4.0.3): it was unreachable, every other host was asked, and the call failed on the first
+     * host's answer with `fallback` true, as if that host had failed.
+     */
+    private fun buildsOwnAnswer(x: TajweedError): Boolean =
+        x is RecognizerException.ModelIncompatible && expectBuild != null && verifier.requireSignature
+
     /** One request for a small file at [url]; [tap] counts it for its `models` host (34.6). */
     private fun fetchOnce(url: String, path: String, tap: ai.quranlab.tajweedformer.cloud.HostTap? = null): ByteArray {
         try {
-            modelRequest(transport, url, path, mapOf("Accept-Encoding" to "identity"), headers, setOf(200), tap = tap).use { r ->
+            modelRequest(transport, url, path, MANIFEST_HEADERS, headers, setOf(200), tap = tap).use { r ->
                 val bytes = r.body.readBytes()
                 if (bytes.size > MAX_MANIFEST_BYTES) {
                     throw RecognizerException.DownloadFailed(path, "too large", WrongAnswer("too large")).at("manifest", "invalid_answer", r.code)
@@ -234,7 +294,8 @@ internal class ModelStore @JvmOverloads constructor(
     /**
      * Downloads what is missing of the CPU profile of [context] (any network), has the Core install every container
      * of it that is not installed yet ([ProtectedBuild.install]: no model may be open in the Core then), and returns
-     * the build as a [ModelFolder]. [onProgress] gets each file's progress; the totals in [ProfileProgress].
+     * the build as a [ModelFolder]. [onProgress] gets each file's progress; the totals in [ProfileProgress]. [carrier]: who
+     * carries the download (38.8).
      */
     @JvmOverloads
     fun ensureCpu(
@@ -243,33 +304,90 @@ internal class ModelStore @JvmOverloads constructor(
         cancel: Cancellation? = null,
         onProgress: ((ProfileProgress) -> Unit)? = null,
         install: Boolean = true,
+        carrier: DownloadCarrier = DownloadCarrier.APP_CALL,
     ): ModelFolder {
+        fetchCpu(build, context, cancel, onProgress, carrier)
         val m = manifest()
-        val c = ctx(context, m)
-        val files = ModelProfile.cpu(m, c)
-        fetchAll(files.filter { !present(it, build) }, cancel, onProgress, m.build)
+        val files = ModelProfile.cpu(m, ctx(context, m))
         if (install) build.install(files, { downloader.isInPlace(it) }, { downloader.local(it) })
         return ModelFolder.protected(build)
     }
 
+    /**
+     * What is missing of the CPU profile of [context] downloaded, and nothing more: no install, no folder (SDK 4.0.5,
+     * contract 38.6: a resume fetched beside its lease installs nothing before the answer names the folder).
+     */
+    fun fetchCpu(
+        build: ProtectedBuild,
+        context: String? = null,
+        cancel: Cancellation? = null,
+        onProgress: ((ProfileProgress) -> Unit)? = null,
+        carrier: DownloadCarrier = DownloadCarrier.APP_CALL,
+    ) {
+        val m = manifest()
+        val c = ctx(context, m)
+        val files = ModelProfile.cpu(m, c)
+        val missing = files.filter { !present(it, build) }
+        // 35.1: a download of the CPU set, its largest file the split file; 35.9 `arms`: how it ended, on P
+        val sp = if (missing.isEmpty()) null else try { split?.invoke() } catch (_: Exception) { null }
+        try {
+            fetchAll(missing, cancel, onProgress, m.build, sp, carrier)
+        } catch (x: Throwable) {
+            if (sp != null && cancel?.isCancelled != true) try { sp.arm(sp.shareOn, true) } catch (_: Exception) {}
+            throw x
+        }
+        if (sp != null) try { sp.arm(sp.shareOn, false) } catch (_: Exception) {}
+    }
+
     /** Downloads [files] (the sample clips, a file the app asked for) that are not on the device yet. */
-    fun fetch(files: List<ModelManifest.FileEntry>, cancel: Cancellation? = null) =
-        fetchAll(files.filter { !downloader.isInPlace(it) }, cancel, null, manifest().build)
+    fun fetch(files: List<ModelManifest.FileEntry>, cancel: Cancellation? = null, carrier: DownloadCarrier = DownloadCarrier.APP_CALL) =
+        fetchAll(files.filter { !downloader.isInPlace(it) }, cancel, null, manifest().build, carrier = carrier)
 
     /**
      * Downloads [files], up to [FILES_AT_ONCE] at a time (4.0.1; until 4.0.0 one after another, the small ones first):
      * the largest first, so the weights (about 54 MB, itself in ranges) start at once and the small files come beside
      * them. See [FilesAtOnce]. Progress is the bytes of all of them together, never lower than a report before it.
+     *
+     * SDK 4.0.5: the files are one download, carried by [carrier]; when it ends, ready or not, what it
+     * kept, continued and started over goes to [SdkObserver.onDownloadEnded].
      */
-    private fun fetchAll(files: List<ModelManifest.FileEntry>, cancel: Cancellation?, onProgress: ((ProfileProgress) -> Unit)?, revision: String) {
+    private fun fetchAll(files: List<ModelManifest.FileEntry>, cancel: Cancellation?, onProgress: ((ProfileProgress) -> Unit)?, revision: String,
+                         split: SplitPlan? = null, carrier: DownloadCarrier = DownloadCarrier.APP_CALL) {
         if (files.isEmpty()) return
         // every file of the build comes only from the folder a lease answer named (18.4.5); none named: none is fetched
         if (filesBase.isEmpty()) throw RecognizerException.DownloadFailed(files.first().path, "no lease answer has named a valid folder for the build")
-        FilesAtOnce(downloader, files.sortedByDescending { it.size }, FILES_AT_ONCE, cancel, onProgress, revision).run()
+        val d = downloader
+        val sorted = files.sortedByDescending { it.size }
+        val tally = DownloadTally(carrier)
+        synchronized(restartsAhead) {
+            for ((why, n) in restartsAhead) tally.restarted(why, n)
+            restartsAhead.clear()
+        }
+        var failed = true
+        try {
+            FilesAtOnce(d, sorted, FILES_AT_ONCE, cancel, onProgress, revision, split, tally).run()
+            failed = false
+        } finally {
+            try {
+                val end = tally.end(revision, sorted.first().role)
+                SdkEvents.emit { it.onDownloadEnded(end) }
+            } catch (_: Exception) {
+            }
+            downloadEnded(d, failed)
+        }
+    }
+
+    /** 34.9.7 item 3: a download ends `ready` or `not_ready` on the host of its last request; then 34.9.2's send. */
+    private fun downloadEnded(d: ModelDownloader, failed: Boolean) {
+        d.lastHost?.let { h -> try { endpoints?.meter?.outcome(h, if (failed) "not_ready" else "ready") } catch (_: Exception) {} }
+        try { ended?.invoke(failed) } catch (_: Exception) {}
     }
 
     companion object {
         const val MAX_MANIFEST_BYTES = 1 shl 20
+
+        /** The manifest request's own headers (the provider's go beside them); a raced attempt is opened with the same. */
+        private val MANIFEST_HEADERS = mapOf("Accept-Encoding" to "identity")
 
         /** Files downloaded at the same time (4.0.1): the weights and three small files, or four small ones. */
         const val FILES_AT_ONCE = 4
@@ -302,6 +420,10 @@ internal class FilesAtOnce(
     private val cancel: Cancellation?,
     private val onProgress: ((ProfileProgress) -> Unit)?,
     private val revision: String,
+    /** SDK 4.0.5: the download's split plan: its largest file is the split file, the others its lanes. */
+    private val split: SplitPlan? = null,
+    /** SDK 4.0.5: the download these files are, told what each file kept and started over. */
+    private val tally: DownloadTally? = null,
 ) {
     private val streams = maxOf(1, minOf(streams, files.size))
     private val total = ModelProfile.bytes(files)
@@ -361,7 +483,10 @@ internal class FilesAtOnce(
             val e = queue.poll() ?: break
             synchronized(state) { busy[w] = true }
             try {
-                downloader.fetch(e, own, { p -> progress(p.path, p.bytes) }, revision, auth)
+                val sp = split
+                val first = e === files.first()
+                downloader.fetch(e, own, { p -> progress(p.path, p.bytes) }, revision, auth,
+                    split = if (first) sp else null, lane = if (sp != null && !first) { h, n -> sp.lane(h, n) } else null, tally = tally)
                 progress(e.path, e.size)
             } catch (x: Throwable) {
                 failed(x)

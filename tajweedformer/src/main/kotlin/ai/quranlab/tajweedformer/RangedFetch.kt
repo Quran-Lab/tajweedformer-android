@@ -79,8 +79,9 @@ internal class RangedFetch(
     private val resumes: Resumes,
     /** The part's digest, made as the complete ranges reach further (shared with [single]). */
     private val hash: PartHash,
-    /** Fetches the file in one request; given the answer when the server answered a range with the whole file. */
-    private val single: (HttpResponse?, Boolean) -> Unit,
+    /** Fetches the file in one request; given the answer when the server answered a range with the whole file. With the
+     *  whole file asked for, the 38.6 reason ([Restart]) counted if it takes the place of the bytes the device holds. */
+    private val single: (HttpResponse?, Boolean, String?) -> Unit,
 ) {
     private val size = e.size
     private val count = ((size + plan.rangeSize - 1) / plan.rangeSize).toInt()
@@ -101,10 +102,10 @@ internal class RangedFetch(
          *  file starts over. */
         object Again : Outcome()
         /** The file is to be fetched whole in one stream: the first answer carried no validator, or the server's file is
-         *  another one now. What the device holds stays until the whole file is there. */
-        object Anew : Outcome()
-        /** The server answered a range with the whole file. */
-        class Whole(val response: HttpResponse) : Outcome()
+         *  another one now. What the device holds stays until the whole file is there ([why]: the 38.6 reason then). */
+        class Anew(val why: String) : Outcome()
+        /** The server answered a range with the whole file (to a request with If-Range: [why] `validator`, else `other`). */
+        class Whole(val response: HttpResponse, val why: String) : Outcome()
         /** The device holds a prefix that one stream wrote, without a validator: it is continued in one stream, with
          *  the Range alone (SPEC 16.2), as a file below the threshold is. */
         object Prefix : Outcome()
@@ -129,23 +130,26 @@ internal class RangedFetch(
             when (val o = a.run()) {
                 Outcome.Done -> return
                 Outcome.Again -> {
+                    val kept = if (part.isFile) part.length() else 0L
                     wipe(part, validatorFile, mapFile)
                     hash.reset()
+                    // 38.6 `map`: the stored ranges are not what their map says
+                    if (kept > 0) stats.restart(Restart.MAP)
                     if (++starts > 1) fail("the part of the file on the device does not match its map")
                 }
-                Outcome.Anew -> {
+                is Outcome.Anew -> {
                     stats.ranged = false
-                    single(null, true)
+                    single(null, true, o.why)
                     return
                 }
                 is Outcome.Whole -> {
                     stats.ranged = false
-                    single(o.response, true)
+                    single(o.response, true, o.why)
                     return
                 }
                 Outcome.Prefix -> {
                     stats.ranged = false
-                    single(null, false)
+                    single(null, false, null)
                     return
                 }
             }
@@ -168,12 +172,21 @@ internal class RangedFetch(
         private val halted = AtomicBoolean(false)
         private val failure = AtomicReference<Throwable?>(null)
         @Volatile private var changed = false
+        /** 38.6: why [changed]: a 200 to If-Range or a 206 of another validator on its host (`validator`), a 200 from
+         *  another host to the Range alone (`other`). */
+        @Volatile private var changedWhy = Restart.VALIDATOR
         /** Ends this attempt's requests that wait for their answer ([halt]). */
         private val ending = Cancellation()
         /** The device holds bytes of the file without the validator they came with: no range can be asked for under it. */
         private var orphaned = false
         /** Those bytes are a prefix that one stream wrote (no map): the stream goes on from its end ([Outcome.Prefix]). */
         private var prefix = false
+        /**
+         * SDK 4.0.5: stored ranges with their map but without the validator
+         * they came with go on with the Range alone, each range held to the manifest's total; the size and SHA-256 decide.
+         * Until 4.0.4 they were thrown away (38.6 `map`) and the file fetched whole.
+         */
+        private var rangeAlone = false
         /** The threads of the ranges that read a refusal: each does the refusal's work on the device before it ends. */
         private val refusing = java.util.concurrent.CopyOnWriteArrayList<Thread>()
         private val inFlight: MutableSet<HttpResponse> = java.util.Collections.newSetFromMap(ConcurrentHashMap())
@@ -188,27 +201,29 @@ internal class RangedFetch(
             val pending = (0 until count).filter { !done[it] }
             if (pending.isEmpty()) return if (part.length() == size) Outcome.Done else Outcome.Again
             // stored bytes without their validator: the whole file in one stream, which replaces them once it is whole
-            if (orphaned) return Outcome.Anew
+            // (38.6 `map`: the ranges cannot be continued from their map without the validator they came with)
+            if (orphaned) return Outcome.Anew(Restart.MAP)
             // the first range that is not complete, asked for here: its answer says how the rest is fetched
             val p = pending.first()
             // an answer that is the file by [AnswerRule]: the range asked for (206), or the whole file (200: the server
             // does not answer ranges, or, with If-Range, its file is another one now; it replaces what the device holds
             // once it is whole)
             val (probe, pg) = firstAnswer(first(p), last(p))
-            if (probe.code == 200) return Outcome.Whole(probe)
+            // 38.6: a 200 to If-Range (only the validator's host is sent it, 28.4) is `validator`, to the Range alone `other`
+            if (probe.code == 200) return Outcome.Whole(probe, if (validator != null && validatorHost == hosts.host(pg)) Restart.VALIDATOR else Restart.OTHER)
             val v = AnswerRule.validator(probe)
             // 28.4: stored ranges of another host's answers are continued here with the Range alone (each range is held to
             // the manifest's total, and the size and SHA-256 decide); the validator stays with its host
             val sameHost = validator == null || validatorHost == hosts.host(pg)
-            if ((validator == null && v == null) || (validator != null && sameHost && v != validator)) {
+            if ((validator == null && v == null && !rangeAlone) || (validator != null && sameHost && v != validator)) {
                 // no validator to ask the other ranges with, or the file is another one now: whole, in one stream
                 probe.close()
-                return Outcome.Anew
+                return Outcome.Anew(if (validator != null) Restart.VALIDATOR else Restart.OTHER)
             }
             try {
                 // the map before the validator and before any byte (see the class)
                 writeMap()
-                if (validator == null) {
+                if (validator == null && !rangeAlone) {
                     hosts.writeValidator(validatorFile, v!!, pg)
                     validator = v
                     validatorHost = hosts.host(pg)
@@ -286,7 +301,7 @@ internal class RangedFetch(
             awaitRefusals()
             if (cancel?.isCancelled == true) fail("cancelled")
             failure.get()?.let { throw it }
-            if (changed) return Outcome.Anew
+            if (changed) return Outcome.Anew(changedWhy)
             if (!done.all { it }) fail("not every range of the file arrived (the part and its map are kept for a resume)")
             return if (part.length() == size) Outcome.Done else Outcome.Again
         }
@@ -361,8 +376,11 @@ internal class RangedFetch(
             if (mapFile.exists()) {
                 val m = readMap()
                 if (m == null || m.first != size || m.second != plan.rangeSize) {
+                    val kept = part.length()
                     wipe(part, validatorFile, mapFile)
                     hash.reset()
+                    // 38.6 `map`: stored ranges whose map cannot be read (as this file's ranges)
+                    if (kept > 0) stats.restart(Restart.MAP)
                     return
                 }
                 for (k in m.third) if (k in 0 until count) done[k] = true
@@ -371,12 +389,16 @@ internal class RangedFetch(
                 if (have > size) {
                     wipe(part, validatorFile, mapFile)
                     hash.reset()
+                    // 38.6 `too_long`: a single partial file longer than the manifest's size
+                    stats.restart(Restart.TOO_LONG)
                     return
                 }
                 for (k in 0 until count) if (last(k) < have) done[k] = true
             }
             val v = hosts.readValidator(validatorFile)
-            if (v == null) {
+            if (v == null && mapFile.exists() && (0 until count).any { done[it] }) {
+                rangeAlone = true
+            } else if (v == null) {
                 orphaned = true
                 prefix = !mapFile.exists() && part.length() > 0
             }
@@ -474,6 +496,7 @@ internal class RangedFetch(
                             bad = AnswerRule.range(resp, pos, b, size)
                             // only the validator's host is held to it (28.4): another host's ETag is its own
                             if (bad == null && validatorHost == hosts.host(g) && AnswerRule.validator(resp) != validator) {
+                                changedWhy = Restart.VALIDATOR
                                 changed = true
                                 halt()
                                 throw Halted()
@@ -482,6 +505,8 @@ internal class RangedFetch(
                         200 -> {
                             // a range with If-Range answered with a whole file: it is another file now, or no file at
                             // all; the whole file is asked for in one stream, which takes only a 200 of the file's length
+                            // (38.6: a 200 from another host, sent the Range alone, is `other`)
+                            changedWhy = if (validatorHost == hosts.host(g)) Restart.VALIDATOR else Restart.OTHER
                             changed = true
                             halt()
                             throw Halted()
@@ -661,6 +686,8 @@ internal class RangedFetch(
             map.delete()
             File(map.path + ".tmp").delete()
             File(part.path + ModelDownloader.NEW_SUFFIX).delete()
+            // SDK 4.0.5 (35.8): the ranges a split kept beside the part
+            SplitFiles.wipe(part)
         }
     }
 }

@@ -24,6 +24,9 @@ internal interface TajweedObserver {
     /** One model update attempt of a download profile, summed per day. */
     fun onDownload(e: Download) {}
 
+    /** SDK 4.0.5: one download ended (one call's files, ready or not): its continuity counts. */
+    fun onDownloadEnded(e: DownloadEnded) {}
+
     /** A recitation session (one take) started. */
     fun onSessionStart(e: SessionStart) {}
 
@@ -56,6 +59,25 @@ internal interface TajweedObserver {
     data class Download(val revision: String, val profile: String, val bytes: Long, val success: Boolean, val resumed: Boolean, val build: String = "",
                         /** A failed one's telemetry reason: `network`, `http`, `hash_mismatch`, `signature`, `storage`, `other`. */
                         val failureReason: String? = null)
+
+    /** SDK 4.0.5: what one download continued, kept and started over (its `downloads` entry's counts). */
+    data class DownloadEnded(
+        val revision: String,
+        val profile: String,
+        val build: String = "",
+        /** It went on from kept bytes an earlier call or process left (`resumed`, once per download). */
+        val resumed: Boolean = false,
+        /** kB (1000 bytes) of those kept bytes (`resumed_kb`). */
+        val resumedKb: Long = 0,
+        /** Who carried it when it went on after a break: `start`, `call` or `system`; null: it did not. */
+        val continued: String? = null,
+        /** The platform's work carried it while the app was away (`handed`). */
+        val handed: Boolean = false,
+        /** The start's resume: ms from the Client's creation to its first byte (`resume_ms`, once per process). */
+        val resumeMs: Long? = null,
+        /** Files that started over, by reason (`restarted`). */
+        val restarted: Map<String, Int> = emptyMap(),
+    )
 
     data class SessionStart(
         /** The model's version. */

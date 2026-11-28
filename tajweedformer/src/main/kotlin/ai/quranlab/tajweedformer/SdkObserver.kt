@@ -52,6 +52,9 @@ internal interface SdkObserver {
     /** A model file finished downloading: verified and in place, or failed (and deleted). */
     fun onDownloadFinished(result: DownloadResult) {}
 
+    /** SDK 4.0.5: a download (one call's files) ended, ready or not, after its files' [onDownloadFinished]. */
+    fun onDownloadEnded(end: DownloadEnd) {}
+
     /** A backend's self-test ran (the CPU engine's first, then the NPU's against it). */
     fun onSelfTest(result: SelfTestResult) {}
 
@@ -180,6 +183,76 @@ internal data class DownloadResult(
 ) {
     /** The protocol that carried most of the bytes (also when none came), or null when no answer came. */
     val protocol: String? get() = protocols.entries.maxByOrNull { it.value }?.key
+}
+
+/**
+ * SDK 4.0.5: one download as its continuity counts see it. A download is one call's files ([ModelStore]'s
+ * `fetchAll`: the CPU set of a context, the sample clips, the reference data, the accelerator's program).
+ */
+internal data class DownloadEnd(
+    /** The manifest revision (build id) the files belong to. */
+    val revision: String,
+    /** The role of its largest file (`npu-...`: the accelerator's profile). */
+    val role: String,
+    /** Bytes its files had on the device from an earlier call or process and used (dropped ones not: 38.6). */
+    val keptBytes: Long,
+    /** Who carried it when it went on after a break ([DownloadCarrier.went]): `system`, `start` or `call`; else null. */
+    val continued: String?,
+    /** Carried by the platform's work while the app was away (38.4). */
+    val handed: Boolean,
+    /** The start's resume: ms from the Client's creation to the download's first byte, once per process; else null. */
+    val resumeMs: Long?,
+    /** The files that started over (38.6), by [Restart] reason. */
+    val restarted: Map<String, Int>,
+)
+
+/** Contract 38.6: why a file started over (its kept bytes dropped, the file fetched from byte 0), 38.8's `restarted` keys. */
+internal object Restart {
+    /** A 200 answered a request with If-Range: the file changed on that host. */
+    const val VALIDATOR = "validator"
+    /** A single partial file longer than the manifest's size, or a 416 to its resume. */
+    const val TOO_LONG = "too_long"
+    /** The whole file's SHA-256 is not the manifest's. */
+    const val HASH = "hash"
+    /** Stored ranges that cannot be continued from their map. */
+    const val MAP = "map"
+    /** A 200 to a Range sent alone (another host, or a host that ignored the Range). */
+    const val OTHER = "other"
+
+    /** In the server's order. */
+    val WHY = listOf(VALIDATOR, TOO_LONG, HASH, MAP, OTHER)
+}
+
+/**
+ * SDK 4.0.5: who carries a download, and what it went on from. [by] is [SYSTEM] (the platform's work:
+ * Android's WorkManager run), [START] (the Client's start resume, 38.5) or [CALL] (an app's call: `model()`,
+ * `prefetch()`, a session on another context, and what an open fetches beside it).
+ */
+internal data class DownloadCarrier(
+    val by: String = CALL,
+    /** An owed record was on the device when the download began (38.3): it goes on after a break even with no kept byte. */
+    val owed: Boolean = false,
+    /** The platform's work carries it while the app is not in the foreground (38.8 `handed`). */
+    val handed: Boolean = false,
+    /** The start's resume: the Client's creation ([System.nanoTime]), for `resume_ms`; null for any other. */
+    val since: Long? = null,
+) {
+    /**
+     * Whether a download went on after a break: it used [keptBytes] from an earlier call or process, or an owed record was
+     * there and a byte of it arrived ([arrived]; an owed download that brought nothing has not gone on yet).
+     */
+    fun went(keptBytes: Long, arrived: Boolean): Boolean = keptBytes > 0 || (owed && arrived)
+
+    companion object {
+        const val SYSTEM = "system"
+        const val START = "start"
+        const val CALL = "call"
+
+        /** 38.8 `continued`'s keys in the server's order. */
+        val KEYS = listOf(START, CALL, SYSTEM)
+
+        @JvmField val APP_CALL = DownloadCarrier()
+    }
 }
 
 internal data class SelfTestResult(

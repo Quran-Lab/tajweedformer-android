@@ -28,6 +28,11 @@ internal interface TajweedEngine : AutoCloseable {
 
     /** The same, on the accelerator when [accelerator] and the engine has one promoted (else the CPU). */
     fun createStream(heads: Set<HeadId>, accelerator: Boolean): TajweedEngineStream = createStream(heads)
+
+    /** The same for a take whose Session tells [input] (SDK 4.0.5, contract 30: a take on the CPU engine may move to the
+     *  accelerator mid-take once its build is ready). */
+    fun createStream(heads: Set<HeadId>, accelerator: Boolean, input: ai.quranlab.tajweedformer.core.LiveInput): TajweedEngineStream =
+        createStream(heads, accelerator)
 }
 
 internal interface TajweedEngineStream : AutoCloseable {
@@ -49,6 +54,10 @@ internal interface TajweedEngineStream : AutoCloseable {
     /** After a [pushAudio] or [finish]: the take's chunk index its chunks start at when they REDO chunks already
      *  delivered, else -1. */
     fun takeRedo(): Int = -1
+
+    /** After a [pushAudio] or [finish]: `fromChunk` once when the take moved to the accelerator in it (a live promotion,
+     *  contract 30.5: the chunks from it come from the accelerator, none is handed out again), else -1. */
+    fun takeLiveSwap(): Int = -1
 }
 
 /** Makes the CPU engine for a model and context. */
@@ -252,10 +261,57 @@ internal class Recognizer private constructor(
             plan.report(ai.quranlab.tajweedformer.core.PromotionInfo(plan.soc, model.manifest.build, context, promoted = false,
                 reason = "failover", detail = why, failover = true, version = model.manifest.version ?: ""))
         }
-        Thread({ try { promote(ce, plan, key) } finally { promoting.remove(e) } }, "tajweedformer-accel").apply {
+        // SDK 4.0.5: a take on the CPU engine while this build loads may move to it once it is ready
+        ce.live = liveHooks(ce, plan, key)
+        ce.liveLoading = true
+        Thread({
+            try {
+                promote(ce, plan, key)
+            } finally {
+                ce.liveLoading = false
+                promoting.remove(e)
+            }
+        }, "tajweedformer-accel").apply {
             isDaemon = true
             priority = Thread.MIN_PRIORITY
         }.start()
+    }
+
+    /** What a take of this engine needs for a live promotion: the context, the vocabulary's word bar, the
+     *  build's signed tolerance, the config's flag, the device's conditions, the record and the telemetry. */
+    private fun liveHooks(ce: ai.quranlab.tajweedformer.core.AcceleratorHost, plan: ai.quranlab.tajweedformer.core.AcceleratorPlan,
+                          key: String): ai.quranlab.tajweedformer.core.LiveHooks {
+        val v = model.vocabulary
+        val bar = (0 until v.size).firstOrNull { v.symbol(it) == "|" } ?: -1
+        return ai.quranlab.tajweedformer.core.LiveHooks(context, bar, plan.tolerance, flag = plan.liveFlag, conditions = plan.conditions,
+            ended = { e -> liveEnded(ce, plan, key, e) }, tally = { t -> plan.liveTally(t) }, constants = plan.liveConstants,
+            log = plan.liveLog)
+    }
+
+    /**
+     * 30.6: a live attempt ended (on the engine thread, its accelerator stream gone). A swap: the take is an accelerator
+     * take. Otherwise the record is written by the failover's rule for the same trouble ([AcceleratorRecords.liveTrouble]);
+     * when that takes the build back, its program is released at once and later takes run on the CPU engine.
+     */
+    private fun liveEnded(ce: ai.quranlab.tajweedformer.core.AcceleratorHost, plan: ai.quranlab.tajweedformer.core.AcceleratorPlan,
+                          key: String, e: ai.quranlab.tajweedformer.core.LiveEnd) {
+        val kind = when (e.record) {
+            "disagreement" -> "disagreement"
+            "deadline_miss" -> "deadline_miss"
+            "by_cause" -> e.cause ?: "exception"
+            else -> return
+        }
+        val taken = try { plan.records.liveTrouble(key, kind, plan.clock()) } catch (_: Exception) { "process" } ?: return
+        try { ce.releaseAccelerator() } catch (_: Exception) {}
+        val build = model.manifest.build
+        val c = BackendChoice(Backend.CPU, "failover", "live promotion (${e.outcome}, $taken): ${e.detail}", options.soc, context, build)
+        backendChoice = c
+        SdkEvents.emit { it.onBackendSelected(c) }
+        try {
+            plan.report(ai.quranlab.tajweedformer.core.PromotionInfo(plan.soc, build, context, promoted = false, reason = "failover",
+                detail = "live ${e.outcome}: ${e.detail}".take(120), version = model.manifest.version ?: "", demoted = true))
+        } catch (_: Exception) {
+        }
     }
 
     /** The engines a promotion attempt runs for ([promoteLater]). */
@@ -294,80 +350,134 @@ internal class Recognizer private constructor(
             report("compile", "crash", "the process ended during the preparation twice", null)
             return
         }
-        val t0 = System.nanoTime()
-        // the Core's prepare on a thread of its own, waited for at most plan.prepareDeadlineMs: a vendor dispatch that
-        // does not answer (the Pixel 10's launch firmware waits on its service) never keeps the promotion waiting; the
-        // takes run on the CPU engine meanwhile, and a late answer is released, never promoted
-        val abandoned = java.util.concurrent.atomic.AtomicBoolean(false)
-        val released = java.util.concurrent.atomic.AtomicBoolean(false)
-        fun releaseLate() {
-            if (released.compareAndSet(false, true)) onEngineLater { try { e.releaseAccelerator() } catch (_: Exception) {} }
+        // SDK 4.0.5: the prepares a lock or the app's leaving cut in this run; and a prepare given up at
+        // its deadline that has not answered yet (the next one starts only once it has, and its program is let go)
+        var cuts = 0
+        var late: Pair<java.util.concurrent.Future<*>, () -> Unit>? = null
+        var t0 = System.nanoTime()
+        // 21.7: a prepare the device's lock or the app's leaving cut is not now. Nothing is counted against the build: no
+        // attempt ends, the key is as it stood before the run (no failure, no hold, no backoff), and it counts once in the
+        // entry's `not_now`. True: the run waits for an unlocked device and the app in the foreground and prepares again;
+        // false: the run ends here on the CPU engine (a promoted key's load at once, else the 4th cut, a wait that did
+        // not end, the recognizer closed) and the next run goes on from there
+        fun notNow(why: String): Boolean {
+            cuts++
+            records.restore(key, before)
+            try {
+                plan.report(ai.quranlab.tajweedformer.core.PromotionInfo(plan.soc, build, context, promoted = false,
+                    version = model.manifest.version ?: "", notNow = why))
+            } catch (_: Exception) {
+            }
+            if (passedBefore || cuts > ai.quranlab.tajweedformer.core.NotNowWatch.RUNS_MAX) return false
+            // no take keeps its audio for this build while the run waits
+            e.liveLoading = false
+            if (!awaitBack(plan, e)) return false
+            e.liveLoading = true
+            return records.begin(key, plan.dispatchId)
         }
-        val prepare = java.util.concurrent.FutureTask {
-            val n = e.prepareAccelerator(plan.kind, plan.dispatchDir)
-            if (abandoned.get()) releaseLate()
-            n
-        }
-        Thread(prepare, "tajweedformer-accel-prepare").apply {
-            isDaemon = true
-            priority = Thread.MIN_PRIORITY
-        }.start()
-        val name = try {
-            prepare.get(plan.prepareDeadlineMs, java.util.concurrent.TimeUnit.MILLISECONDS)
-        } catch (_: java.util.concurrent.TimeoutException) {
-            abandoned.set(true)
-            if (prepare.isDone) try { prepare.get(); releaseLate() } catch (_: Exception) {}
-            hold(ai.quranlab.tajweedformer.core.AcceleratorRecords.UNSUPPORTED, "compile: no answer in ${plan.prepareDeadlineMs} ms")
-            report("compile", "compile_timeout", "no answer in ${plan.prepareDeadlineMs} ms", null)
-            return
-        } catch (w: java.util.concurrent.ExecutionException) {
-            val x = w.cause as? ai.quranlab.tajweedformer.core.CoreException
-            if (x == null) {
+        var prepared: String? = null
+        while (prepared == null) {
+            late?.let { (f, release) ->
+                if (!settled(f, release, plan.prepareDeadlineMs)) return records.restore(key, before)
+                late = null
+            }
+            t0 = System.nanoTime()
+            val seen = try { plan.interruptions() } catch (_: Exception) { ai.quranlab.tajweedformer.core.NotNowWatch.Count() }
+            fun cutBy(reason: String): String? = try {
+                ai.quranlab.tajweedformer.core.NotNowWatch.why(reason, seen, plan.interruptions(), plan.away())
+            } catch (_: Exception) {
+                null
+            }
+            // the Core's prepare on a thread of its own, waited for at most plan.prepareDeadlineMs: a vendor dispatch that
+            // does not answer (the Pixel 10's launch firmware waits on its service) never keeps the promotion waiting; the
+            // takes run on the CPU engine meanwhile, and a late answer is released, never promoted
+            val abandoned = java.util.concurrent.atomic.AtomicBoolean(false)
+            val released = java.util.concurrent.atomic.AtomicBoolean(false)
+            fun releaseLate() {
+                if (released.compareAndSet(false, true)) onEngineLater { try { e.releaseAccelerator() } catch (_: Exception) {} }
+            }
+            val prepare = java.util.concurrent.FutureTask {
+                val n = e.prepareAccelerator(plan.kind, plan.dispatchDir)
+                if (abandoned.get()) releaseLate()
+                n
+            }
+            Thread(prepare, "tajweedformer-accel-prepare").apply {
+                isDaemon = true
+                priority = Thread.MIN_PRIORITY
+            }.start()
+            prepared = try {
+                prepare.get(plan.prepareDeadlineMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (_: java.util.concurrent.TimeoutException) {
+                abandoned.set(true)
+                if (prepare.isDone) try { prepare.get(); releaseLate() } catch (_: Exception) {}
+                // 21.7: the freezer stopped the process with the prepare in it (the app left, or the device locked), and
+                // the deadline fired when it thawed: not now, decided before anything is held or reported
+                val why = cutBy("compile_timeout")
+                if (why != null) {
+                    late = prepare to ::releaseLate
+                    if (notNow(why)) continue
+                    return
+                }
+                hold(ai.quranlab.tajweedformer.core.AcceleratorRecords.UNSUPPORTED, "compile: no answer in ${plan.prepareDeadlineMs} ms")
+                report("compile", "compile_timeout", "no answer in ${plan.prepareDeadlineMs} ms", null)
+                return
+            } catch (w: java.util.concurrent.ExecutionException) {
+                val x = w.cause as? ai.quranlab.tajweedformer.core.CoreException
+                if (x == null) {
+                    records.end(key, "waiting")
+                    return
+                }
+                val qc = ai.quranlab.tajweedformer.core.Core
+                // 21.6: the lease in force allows no accelerator program (it changed since the attempt was asked for): not a
+                // failure and not an attempt. The key stays as it stood (a promoted key stays promoted; 4.0.1 replaced its
+                // pass with `waiting`), the CPU engine runs, and it is said as the deny list says a denial, not as `other`
+                if (x.status == qc.E_LEASE && x.detail == qc.D_LEASE_NO_ACCEL) {
+                    records.restore(key, before)
+                    try { plan.leaseNoAccel() } catch (_: Exception) {}
+                    return
+                }
+                val reason = when (x.detail) {
+                    qc.D_ACCEL_PROGRAM -> "compile_error"
+                    qc.D_ACCEL_RUNTIME, qc.D_ACCEL_CONTRACT -> "load_error"
+                    qc.D_ACCEL_FIRMWARE -> "firmware"
+                    qc.D_ACCEL_DISPATCH -> "dispatch"
+                    else -> "other"
+                }
+                // 21.7: a compile or load error while the device locked or the app left: not now (firmware, dispatch and
+                // the rest count as before)
+                val why = cutBy(reason)
+                if (why != null) {
+                    if (notNow(why)) continue
+                    return
+                }
+                when {
+                    x.status != qc.E_ENGINE -> records.end(key, "waiting", x.message)
+                    // Core 69276aa: firmware known not to set a program up (the Pixel 10's launch firmware), refused in
+                    // milliseconds: the SDK stops asking (no download, no prepare) until the OS build changes
+                    x.detail == qc.D_ACCEL_FIRMWARE ->
+                        hold(ai.quranlab.tajweedformer.core.AcceleratorRecords.FIRMWARE, x.message ?: reason)
+                    // the vendor's service did not answer: the CPU engine; the Core refuses every later prepare of this
+                    // process at once, and the next start asks again
+                    x.detail == qc.D_ACCEL_DISPATCH -> records.end(key, "waiting", x.message)
+                    // the runtime or the vendor's dispatch refused the program on this OS build (the Pixel 10's launch
+                    // firmware: its dispatch times out): tried again after an SDK or OS update or 30 days, not for good
+                    x.detail == qc.D_ACCEL_PROGRAM || x.detail == qc.D_ACCEL_RUNTIME ->
+                        hold(ai.quranlab.tajweedformer.core.AcceleratorRecords.UNSUPPORTED, x.message ?: reason)
+                    // the device's side too (Stage B): LiteRT's entry points split over images (another LiteRT build, or a
+                    // hook: risk signal 8 is the Core's), or an OS below the program's floor: tried again after an update
+                    x.detail == qc.D_ACCEL_HOOKED || x.detail == qc.D_ACCEL_PLATFORM ->
+                        hold(ai.quranlab.tajweedformer.core.AcceleratorRecords.UNSUPPORTED, x.message ?: reason)
+                    // the build's own fault (a program that breaks the host contract, no complete program): off for good
+                    else -> records.end(key, ai.quranlab.tajweedformer.core.AcceleratorRecords.FAILED, x.message)
+                }
+                report("compile", reason, qc.detailName(x.status, x.detail) ?: qc.statusName(x.status), null)
+                return
+            } catch (_: Exception) {
                 records.end(key, "waiting")
                 return
             }
-            val qc = ai.quranlab.tajweedformer.core.Core
-            // 21.6: the lease in force allows no accelerator program (it changed since the attempt was asked for): not a
-            // failure and not an attempt. The key stays as it stood (a promoted key stays promoted; 4.0.1 replaced its
-            // pass with `waiting`), the CPU engine runs, and it is said as the deny list says a denial, not as `other`
-            if (x.status == qc.E_LEASE && x.detail == qc.D_LEASE_NO_ACCEL) {
-                records.restore(key, before)
-                try { plan.leaseNoAccel() } catch (_: Exception) {}
-                return
-            }
-            val reason = when (x.detail) {
-                qc.D_ACCEL_PROGRAM -> "compile_error"
-                qc.D_ACCEL_RUNTIME, qc.D_ACCEL_CONTRACT -> "load_error"
-                qc.D_ACCEL_FIRMWARE -> "firmware"
-                qc.D_ACCEL_DISPATCH -> "dispatch"
-                else -> "other"
-            }
-            when {
-                x.status != qc.E_ENGINE -> records.end(key, "waiting", x.message)
-                // Core 69276aa: firmware known not to set a program up (the Pixel 10's launch firmware), refused in
-                // milliseconds: the SDK stops asking (no download, no prepare) until the OS build changes
-                x.detail == qc.D_ACCEL_FIRMWARE ->
-                    hold(ai.quranlab.tajweedformer.core.AcceleratorRecords.FIRMWARE, x.message ?: reason)
-                // the vendor's service did not answer: the CPU engine; the Core refuses every later prepare of this
-                // process at once, and the next start asks again
-                x.detail == qc.D_ACCEL_DISPATCH -> records.end(key, "waiting", x.message)
-                // the runtime or the vendor's dispatch refused the program on this OS build (the Pixel 10's launch
-                // firmware: its dispatch times out): tried again after an SDK or OS update or 30 days, not for good
-                x.detail == qc.D_ACCEL_PROGRAM || x.detail == qc.D_ACCEL_RUNTIME ->
-                    hold(ai.quranlab.tajweedformer.core.AcceleratorRecords.UNSUPPORTED, x.message ?: reason)
-                // the device's side too (Stage B): LiteRT's entry points split over images (another LiteRT build, or a
-                // hook: risk signal 8 is the Core's), or an OS below the program's floor: tried again after an update
-                x.detail == qc.D_ACCEL_HOOKED || x.detail == qc.D_ACCEL_PLATFORM ->
-                    hold(ai.quranlab.tajweedformer.core.AcceleratorRecords.UNSUPPORTED, x.message ?: reason)
-                // the build's own fault (a program that breaks the host contract, no complete program): off for good
-                else -> records.end(key, ai.quranlab.tajweedformer.core.AcceleratorRecords.FAILED, x.message)
-            }
-            report("compile", reason, qc.detailName(x.status, x.detail) ?: qc.statusName(x.status), null)
-            return
-        } catch (_: Exception) {
-            records.end(key, "waiting")
-            return
         }
+        val name = prepared ?: return
         val ms = (System.nanoTime() - t0) / 1e6
         var accMs: Double? = null
         var cpuMs: Double? = null
@@ -428,12 +538,51 @@ internal class Recognizer private constructor(
             }
         }
         records.end(key, ai.quranlab.tajweedformer.core.AcceleratorRecords.PASSED, extra = mapOf("dispatch" to plan.dispatchId))
+        // the device proof of live promotion only: the build becomes ready this much later (a take in that time runs on
+        // the CPU engine and is promoted live)
+        val hold = ai.quranlab.tajweedformer.core.LiveProof.holdPromoteMs
+        if (hold > 0) try { Thread.sleep(hold) } catch (_: InterruptedException) { return }
         if (closed || engine !== e) return
         e.promote()
         val c = BackendChoice(Backend.NPU, "promoted", name, options.soc, context, build)
         backendChoice = c
         SdkEvents.emit { it.onBackendSelected(c) }
         report(null, null, name, ms, accMs, cpuMs)
+    }
+
+    /**
+     * SDK 4.0.5: waits for an unlocked device and the app in the foreground
+     * ([ai.quranlab.tajweedformer.core.AcceleratorPlan.away]), each wait at most
+     * [ai.quranlab.tajweedformer.core.NotNowWatch.RECHECK_MS] and ended early when the app comes back. False when the
+     * recognizer closed, its engine changed, or [ai.quranlab.tajweedformer.core.NotNowWatch.WAITS_MAX] waits went by
+     * (the run ends for now; nothing is counted).
+     */
+    private fun awaitBack(plan: ai.quranlab.tajweedformer.core.AcceleratorPlan, e: ai.quranlab.tajweedformer.core.AcceleratorHost): Boolean {
+        val w = ai.quranlab.tajweedformer.core.NotNowWatch
+        var waits = 0
+        while (true) {
+            if (closed || engine !== e) return false
+            if ((try { plan.away() } catch (_: Exception) { null }) == null) return true
+            if (++waits > w.WAITS_MAX) return false
+            try { plan.awaitBack(w.RECHECK_MS) } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * 21.7: a prepare given up at its deadline ([f]) before the next one starts: waited for at most [ms] (once the
+     * process thawed it answers), its late program released ([release], once) on the engine thread, and that release
+     * run first, so it never takes the next prepare's program. False: it did not answer, or the engine's thread has
+     * ended; no other prepare starts then.
+     */
+    private fun settled(f: java.util.concurrent.Future<*>, release: () -> Unit, ms: Long): Boolean {
+        try {
+            f.get(ms, java.util.concurrent.TimeUnit.MILLISECONDS)
+            release()
+        } catch (_: java.util.concurrent.TimeoutException) {
+            return false
+        } catch (_: Exception) {
+        }
+        return try { executor.submit {}.get(); true } catch (_: Exception) { false }
     }
 
     /**
@@ -564,6 +713,17 @@ internal class RecognizerSession internal constructor(
      *  the flush) is neither delivered nor counted, and the take's heads are those chunks'. */
     fun stopAfter(chunks: Int) { stopAt = chunks }
     private var lastBackend = info.backend
+
+    /** SDK 4.0.5: what the Session knows that a live promotion needs (the source, when each piece was
+     *  taken from it, interruptions), read by the engine's stream on the engine thread. */
+    val live = ai.quranlab.tajweedformer.core.LiveInput()
+
+    /** Audio the app pushed (`session.push`): read as fast as possible once it runs ahead of real time (30.1). */
+    private var pushedAt0 = -1L
+    private var pushedSamples = 0L
+
+    /** A live swap no chunk carried yet (its call gave none): the next chunk carries it. */
+    private var swapPending = -1
     // Batched appends: audio waits here (the caller's side) until the engine can run a chunk with it.
     private val appendLock = Mutex()
     private val pending = FloatArray(maxOf(16_000, (engine.chunkMs.toLong() * info.sampleRate / 1000).toInt() + info.sampleRate / 10))
@@ -612,6 +772,7 @@ internal class RecognizerSession internal constructor(
             val n = minOf(length.toLong(), maxSamples - taken).toInt()
             if (n <= 0) return
             taken += n
+            noteTaken(n)
             val need = nextNeed()
             if (need >= 0 && taken < need && n <= pending.size - pendingN) {
                 System.arraycopy(samples, offset, pending, pendingN, n)
@@ -619,6 +780,26 @@ internal class RecognizerSession internal constructor(
                 return
             }
             hop(samples, offset, n, finish = false)
+        }
+    }
+
+    /**
+     * 30.1: when this piece was taken from its source, for a live promotion's late chunks, by the audio's own schedule
+     * (an engine that falls behind holds the caller, so the time of the call would always look on time): the
+     * microphone's and a real-time clip's feeders say it themselves ([LiveInput.takenAtMs]); pushed audio is on the
+     * schedule of its first push and its samples while the pushes keep real time, and read as fast as possible (never
+     * late) once they run more than a chunk ahead of it; a clip read as fast as possible is never late.
+     */
+    private fun noteTaken(n: Int) {
+        when (live.source) {
+            "fast" -> live.takenAtMs = -1
+            "pushed" -> {
+                val now = ai.quranlab.tajweedformer.core.LiveInput.now()
+                if (pushedAt0 < 0) pushedAt0 = now
+                pushedSamples += n
+                val due = pushedAt0 + pushedSamples * 1000 / info.sampleRate
+                live.takenAtMs = if (due - now > engine.chunkMs) -1 else due
+            }
         }
     }
 
@@ -657,17 +838,18 @@ internal class RecognizerSession internal constructor(
             val b0 = if (prof) System.nanoTime() else 0L
             // the two heads speech is read from are always computed, whatever the app selected; they are handed to
             // the app, and counted, only when selected
-            val s = stream ?: engine.createStream(select + SpeechFrames.HEADS, accelerator = !cpuOnly).also { stream = it }
+            val s = stream ?: engine.createStream(select + SpeechFrames.HEADS, accelerator = !cpuOnly, input = live).also { stream = it }
             if (prof) StageClock.lap(StageClock.STREAM_OPEN_CLOSE, b0)
             val t0 = System.nanoTime()
-            // each call's chunks with where they start when they redo delivered ones (takeRedo)
-            val parts = ArrayList<Pair<List<HeadValues>, Int>>(3)
-            if (buffered > 0) parts += s.pushAudio(pending, 0, buffered) to s.takeRedo()
-            if (length > 0) parts += s.pushAudio(samples!!, offset, length) to s.takeRedo()
+            // each call's chunks with where they start when they redo delivered ones (takeRedo), where a live swap in it
+            // moved the take to the accelerator (takeLiveSwap), and the backend after it
+            val parts = ArrayList<Part>(3)
+            if (buffered > 0) parts += Part(s.pushAudio(pending, 0, buffered), s.takeRedo(), s.takeLiveSwap(), s.backend)
+            if (length > 0) parts += Part(s.pushAudio(samples!!, offset, length), s.takeRedo(), s.takeLiveSwap(), s.backend)
             this.samples += buffered + length
             var take: Pair<HeadValues, Backend>? = null
             if (finish) {
-                parts += s.finish() to s.takeRedo()
+                parts += Part(s.finish(), s.takeRedo(), s.takeLiveSwap(), s.backend)
                 deliver(parts, (System.nanoTime() - t0) / 1e9, s.backend, final = true)
                 val all = s.takeHeads() ?: kept
                 val heads = if (stopAt in 0 until all.size) all.subList(0, stopAt) else all
@@ -731,21 +913,29 @@ internal class RecognizerSession internal constructor(
         }
     }
 
+    /** One engine call's chunks: where they start when they redo delivered ones, a live swap in the call (its
+     *  `fromChunk`), and the backend after the call. */
+    private class Part(val heads: List<HeadValues>, val redo: Int, val swap: Int, val backend: Backend)
+
     /** The chunks of one hop's calls; a call whose chunks redo delivered ones (from index `redo`) rewinds to it.
-     *  With [final] (the take's last engine call) the last chunk delivered is marked as the take's last. */
-    private fun deliver(parts: List<Pair<List<HeadValues>, Int>>, seconds: Double, backend: Backend, final: Boolean = false) {
-        val n = parts.sumOf { it.first.size }
+     *  With [final] (the take's last engine call) the last chunk delivered is marked as the take's last. A call with a
+     *  live swap hands out the CPU engine's chunks to `fromChunk - 1` and the accelerator's from it, and
+     *  the swap is marked on the last CPU chunk (or the first chunk after it, when it came in another call). */
+    private fun deliver(parts: List<Part>, seconds: Double, backend: Backend, final: Boolean = false) {
+        val n = parts.sumOf { it.heads.size }
         compute += seconds
         lastBackend = backend
         var left = n
-        for ((heads, redo) in parts) {
-            if (redo in 0 until index) {
-                while (kept.size > redo) kept.removeAt(kept.size - 1)
-                index = redo
+        for (p in parts) {
+            if (p.redo in 0 until index) {
+                while (kept.size > p.redo) kept.removeAt(kept.size - 1)
+                index = p.redo
                 frame = kept.sumOf { it.n40 }
+                swapPending = -1
             }
-            left -= heads.size
-            deliver(heads, if (n > 0) seconds / n else 0.0, lastOfTake = final && left == 0)
+            if (p.swap >= 0) swapPending = p.swap
+            left -= p.heads.size
+            deliver(p.heads, if (n > 0) seconds / n else 0.0, lastOfTake = final && left == 0, p.backend, p.swap)
         }
     }
 
@@ -756,8 +946,8 @@ internal class RecognizerSession internal constructor(
     @Volatile var emitted = 0
         private set
 
-    private fun deliver(heads: List<HeadValues>, perChunk: Double, lastOfTake: Boolean = false) {
-        val backend = lastBackend
+    private fun deliver(heads: List<HeadValues>, perChunk: Double, lastOfTake: Boolean = false, callBackend: Backend = lastBackend,
+                        swap: Int = -1) {
         val observe = SdkEvents.active
         val prof = StageClock.on
         for ((k, h) in heads.withIndex()) {
@@ -766,8 +956,13 @@ internal class RecognizerSession internal constructor(
             var tp = if (prof) System.nanoTime() else 0L
             kept.add(h)
             val i = index++
+            // a live swap in this call: the CPU engine's chunks before fromChunk, the accelerator's from it
+            val backend = if (swap >= 0) (if (i < swap) Backend.CPU else Backend.NPU) else callBackend
+            // the swap goes with its last CPU chunk, or with the first chunk handed out after it
+            val marks = swapPending >= 0 && i >= swapPending - 1
             val chunk = EngineChunk(i, h.only(select), perChunk, backend, frame, replaces = i < highWater, full = h,
-                last = lastOfTake && k == heads.size - 1)
+                last = lastOfTake && k == heads.size - 1, liveSwap = if (marks) swapPending else -1)
+            if (marks) swapPending = -1
             highWater = maxOf(highWater, index)
             events.trySend(chunk)
             emitted++

@@ -22,6 +22,8 @@ internal data class ErrorCause(
      *  one host; null where the cause is no request to a host of section 28. */
     val hostRole: String? = null,
     val fallback: Boolean? = null,
+    /** SDK 4.0.5: the operation's cause chain, the last 8 hops (each a 40.6 object), or null. */
+    val chain: List<Map<String, Any?>>? = null,
 ) {
     companion object {
         /** The cause of [e]: the one tagged where it (or an error it wraps) was made, else what its code and chain say. */
@@ -72,8 +74,11 @@ internal data class ErrorCause(
         /** A request of the API that did not succeed, as a cause at [stage]: no answer (`network`, `timeout`), or its answer. */
         fun ofCloud(e: CloudException, stage: String, retries: Int? = null): ErrorCause {
             val name = ErrorRules.platformName(e)
-            val a = e.api ?: return ErrorCause(stage, if (ErrorRules.timedOut(e)) "timeout" else "network", null, name, retries = retries,
+            val a = e.api ?: return ErrorCause(stage, ErrorRules.noAnswerReason(e), null, name, retries = retries,
                 hostRole = e.hostRole, fallback = e.fallback)
+            // 40.5: a 2xx every host answered that the SDK did not take names the check it failed
+            e.check?.let { c -> return ErrorCause(stage, "invalid_answer", a.status.takeIf { it in 100..599 }, null, ErrorRules.token(c, ErrorRules.ERROR_CODE),
+                retries, e.hostRole, e.fallback) }
             return ErrorCause(stage, ErrorRules.reasonOf(a.status, a.code, a.reason), a.status.takeIf { it in 100..599 }, name,
                 ErrorRules.serverCode(a), retries, e.hostRole, e.fallback)
         }
@@ -165,7 +170,7 @@ internal object ErrorRules {
                 "grace" -> "none" // 18.4.7.1: an expired lease opened in its grace while Quran Lab could not be reached
                 "stopped" -> if (errorCode in KEY_REASONS) "invalid_key" else "server_rejected"
                 "refused" -> if (errorCode == "sdk_too_old") "sdk_too_old" else "server_rejected"
-                "network", "expired" -> "needs_connection"
+                "network", "connect_timeout", "expired" -> "needs_connection"
                 in ATTESTATION, "invalid" -> "server_rejected"
                 else -> "download_failed"
             }
@@ -176,7 +181,7 @@ internal object ErrorRules {
         }
         if (onDevice == "complete" && stage in setOf("config", "register", "attest", "manifest")) return "none"
         if (stage == "register") return "none"
-        if (reason == "network") return if (onDevice == "none") "needs_connection" else "download_failed"
+        if (reason == "network" || reason == "connect_timeout") return if (onDevice == "none") "needs_connection" else "download_failed"
         if (stage == "config" && reason == "unavailable") return "model_unavailable"
         if (stage == "manifest" && reason in setOf("signature", "parse", "incompatible")) {
             return mapOf("signature" to "signature_invalid", "parse" to "model_invalid", "incompatible" to "model_incompatible")[reason]!!
@@ -196,11 +201,11 @@ internal object ErrorRules {
 
     /** 24.1: never the app's own misuse, never a silent plain network failure. */
     fun reported(stage: String, reason: String, code: String): Boolean =
-        code !in CODES_NOT_REPORTED && !(code == "none" && reason == "network")
+        code !in CODES_NOT_REPORTED && !(code == "none" && (reason == "network" || reason == "connect_timeout"))
 
     /** 24.8: the `failure_reasons` name of a failed download's reason. */
     fun telemetryReason(reason: String): String = when (reason) {
-        "network", "timeout" -> "network"
+        "network", "connect_timeout", "timeout" -> "network"
         "http", "rate_limited", "refused", "redirect", "invalid_answer" -> "http"
         "hash" -> "hash_mismatch"
         "signature" -> "signature"
@@ -260,6 +265,16 @@ internal object ErrorRules {
         val t = generateSequence(e) { it.cause }.take(8).firstOrNull { !it.javaClass.name.startsWith("ai.quranlab.") } ?: return null
         return token(t.javaClass.name, ERROR_NAME) ?: token(t.javaClass.simpleName, ERROR_NAME)
     }
+
+    /** Contract 28.12 (SDK 4.0.5): a connect (the name, TCP and TLS) that had not finished at its bound, 24.3's
+     *  `connect_timeout`: no longer `network`, which a name that does not resolve on a device with no network also is. */
+    fun connectTimedOut(e: Throwable): Boolean = generateSequence(e) { it.cause }.take(8).any { it is ConnectTimeout }
+
+    /** 24.3's reason of a request that got no answer at all: `connect_timeout`, `timeout` (a stall) or `network`. */
+    fun noAnswerReason(e: Throwable): String = if (connectTimedOut(e)) "connect_timeout" else if (timedOut(e)) "timeout" else "network"
+
+    /** 24.2 `network` (Android 4.0.5): the kind of network when a request failed. */
+    val NETWORKS = setOf("wifi", "cellular", "other", "none")
 
     /** A wait that ended for its limit (a stall of 16.2, the platform's timeout). */
     fun timedOut(e: Throwable): Boolean = generateSequence(e) { it.cause }.take(8).any { it is java.net.SocketTimeoutException ||
@@ -420,6 +435,11 @@ internal class ErrorReporter(private val dir: File?) {
         // 28.7: the role of the request and whether it asked more than one host, never a host name
         s("host_role")?.takeIf { it in ErrorRules.HOST_ROLES }?.let { e["host_role"] = it }
         (d["fallback"] as? Boolean)?.let { if (e.containsKey("host_role")) e["fallback"] = it }
+        // 24.2 `network` (Android 4.0.5, contract 28.12): the kind of network when the request failed, only beside a role
+        s("network")?.takeIf { it in ErrorRules.NETWORKS && e.containsKey("host_role") }?.let { e["network"] = it }
+        // 40.6: the last occurrence's chain, each hop through its patterns again (a report read back from disk has its
+        // numbers as JSON gives them)
+        OpChain.chain((d["chain"] as? List<*>)?.filterIsInstance<Map<*, *>>())?.let { e["chain"] = it }
         val b = LinkedHashMap<String, Any?>()
         b["day"] = r.day
         b["platform"] = app.platform

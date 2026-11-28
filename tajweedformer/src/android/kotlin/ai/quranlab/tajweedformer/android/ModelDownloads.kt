@@ -1,13 +1,16 @@
 package ai.quranlab.tajweedformer.android
 
 import ai.quranlab.tajweedformer.BackgroundDownloads
+import ai.quranlab.tajweedformer.Cancellation
 import ai.quranlab.tajweedformer.Continued
+import ai.quranlab.tajweedformer.DownloadWork
 import android.content.Context
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
@@ -36,16 +39,26 @@ internal class ModelDownloads(context: Context) : BackgroundDownloads {
     private val app = context.applicationContext
     private val wm by lazy { WorkManager.getInstance(app) }
 
-    override fun owe() {
+    /**
+     * SDK 4.0.5: unique work kept (`KEEP`: a running job is never cancelled by a new download's start),
+     * on any network, with no initial delay; expedited from API 31 (below it expedited work runs as a foreground service
+     * with a notification, which the SDK never posts).
+     */
+    override fun owe() = enqueue(ExistingWorkPolicy.KEEP)
+
+    override fun oweReplacing() = enqueue(ExistingWorkPolicy.REPLACE)
+
+    private fun enqueue(policy: ExistingWorkPolicy) {
         try {
-            wm.enqueueUniqueWork(WORK, ExistingWorkPolicy.REPLACE,
-                OneTimeWorkRequestBuilder<ModelDownloadWorker>()
-                    .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-                    .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
-                    .build())
+            val w = DownloadWork.of(android.os.Build.VERSION.SDK_INT)
+            val b = OneTimeWorkRequestBuilder<ModelDownloadWorker>()
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            if (w.expedited) b.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            wm.enqueueUniqueWork(WORK, policy, b.build())
         } catch (_: Exception) {
             // WorkManager not initialised in this process (an app's own configuration that is not ready): the download
-            // goes on while the process does, and the next call continues it
+            // goes on while the process does, and the next start resumes it (38.5)
         }
     }
 
@@ -56,9 +69,6 @@ internal class ModelDownloads(context: Context) : BackgroundDownloads {
     companion object {
         /** The unique work of the model download. */
         const val WORK = "tajweedformer-model-download"
-
-        /** Runs after which the job gives up until the app asks again (backoff 30 s, doubling). */
-        const val MAX_RUNS = 8
     }
 }
 
@@ -68,14 +78,34 @@ internal class ModelDownloads(context: Context) : BackgroundDownloads {
  * saved last time ([AndroidPlatform.restore]). Its class name is kept in WorkManager's database: it stays.
  */
 internal class ModelDownloadWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+    /**
+     * SDK 4.0.5: the system stopped this run (its 10 minutes, its quotas, the network it needs gone).
+     * WorkManager does not interrupt a [Worker]'s thread: the stop ends the download's requests itself, so the run
+     * returns at once with every byte that arrived kept and the owed record in place.
+     */
+    private val stop = Cancellation()
+
+    override fun onStopped() {
+        stop.cancel()
+    }
+
     override fun doWork(): Result {
         val c = AndroidPlatform.restore(applicationContext) ?: return Result.success()
         val debug = applicationContext.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0
         if (debug) DebugHooks.log("SDK job started in process ${android.os.Process.myPid()} (run ${runAttemptCount + 1})")
-        val did = c.continueDownload()
-        if (debug) DebugHooks.log("SDK job $did in process ${android.os.Process.myPid()}")
+        val did = c.continueDownload(stop = stop)
+        if (debug) DebugHooks.log("SDK job $did in process ${android.os.Process.myPid()}${if (stop.isCancelled) " (stopped by the system)" else ""}")
+        if (stop.isCancelled) {
+            // a stop that is not a cancel is run again by WorkManager; the work is asked for again while the download is
+            // owed (KEEP: the run being stopped is never replaced, and nothing is added when it is still queued). The
+            // SDK's own cancel ([ModelDownloads.settled]) comes only once nothing is owed
+            if (c.downloadOwed) try { ModelDownloads(applicationContext).owe() } catch (_: Exception) {}
+            return Result.retry()
+        }
+        // SDK 4.0.5: the work never gives up while the download is owed (until 4.0.4 it ended after 8
+        // runs and nothing queued it again); a run the system stops keeps its bytes and is retried
         return when (did) {
-            Continued.RETRY -> if (runAttemptCount + 1 < ModelDownloads.MAX_RUNS) Result.retry() else Result.success()
+            Continued.RETRY -> Result.retry()
             Continued.DONE, Continued.GAVE_UP -> Result.success()
         }
     }

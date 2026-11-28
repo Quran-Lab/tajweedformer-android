@@ -123,6 +123,14 @@ public class TajweedSession internal constructor(
     /** The take ended on silence at this many chunks: what the engine gives after them is not part of the take. */
     @Volatile private var silencedAt = -1
 
+    /** The fromChunk of the live swap raised (its first accelerator chunk is no second change). */
+    private var liveSwapRaised = -1
+
+    init {
+        // SDK 4.0.5: pushed audio is read as fast as possible once it runs ahead of real time
+        if (!listening) inner.live.source = "pushed"
+    }
+
     private fun deliver(c: EngineChunk) {
         if (silencedAt >= 0) return
         val rewound = decoder.add(c.full, c.index, c.firstFrame)
@@ -130,7 +138,14 @@ public class TajweedSession internal constructor(
         val raised = ArrayList<TajweedEvent>()
         val b = TajweedBackend.ofChunk(c.backend, recognizer.options.soc)
         val prev = lastBackend
-        if (rewound || (prev != null && prev.kind != b.kind)) raised.add(TajweedEvent.BackendChanged(b, c.index))
+        if (c.liveSwap >= 0) {
+            // SDK 4.0.5: a live promotion moved the take to the accelerator; the chunks from fromChunk
+            // come from it and none is handed out again
+            raised.add(TajweedEvent.BackendChanged(TajweedBackend.ofChunk(Backend.NPU, recognizer.options.soc), c.liveSwap))
+            liveSwapRaised = c.liveSwap
+        } else if (rewound || (prev != null && prev.kind != b.kind && c.index != liveSwapRaised)) {
+            raised.add(TajweedEvent.BackendChanged(b, c.index))
+        }
         lastBackend = b
         val hasSpeech = speech.add(SpeechFrames.active(c.full, vocabulary.blank), raised)
         // with endOnSilenceMs the chunk that carries the frame of `speechEnded` is delivered whole and is the last
@@ -257,6 +272,7 @@ public class TajweedSession internal constructor(
     internal fun feedFrom(input: AudioInput, first: AudioCapture, listenerRef: MicListener) {
         val rate = first.sampleRate
         var capture: AudioCapture? = first
+        inner.live.source = "microphone"
         listenerRef.session = this
         micListener = listenerRef
         // a read gives about 20 ms of audio, so the loop sees a pause, a route change or the end within that time
@@ -273,6 +289,10 @@ public class TajweedSession internal constructor(
         feeder = scope.launch(Dispatchers.IO) {
             // an interruption ended and the microphone is being opened again: a failure here is the interruption's
             var resuming = false
+            // 30.1: the audio's schedule, for a live promotion's late chunks: the first read of each capture, then its
+            // samples (a read that comes late, because the engine held this loop, carries older audio)
+            var micAt0 = -1L
+            var micN = 0L
             try {
                 while (isActive && !ending.get()) {
                     if (listenerRef.paused) {
@@ -283,6 +303,7 @@ public class TajweedSession internal constructor(
                         resuming = true
                         capture = reopen()
                         resuming = false
+                        micAt0 = -1L
                         eventChannel.trySend(TajweedEvent.Resumed())
                         continue
                     }
@@ -290,11 +311,20 @@ public class TajweedSession internal constructor(
                         try { capture?.close() } catch (_: Exception) {}
                         capture = null
                         capture = reopen()
+                        micAt0 = -1L
                         eventChannel.trySend(TajweedEvent.Interrupted(TajweedEvent.Interrupted.Cause.ROUTE_CHANGE))
                     }
                     val buffer = capture?.read() ?: throw RecognizerException.MicrophoneUnavailable("the recording stopped")
                     // what the microphone gave while another app held the audio is not take audio
-                    if (!listenerRef.paused && !ending.get()) inner.append(buffer)
+                    if (!listenerRef.paused && !ending.get()) {
+                        if (micAt0 < 0) {
+                            micAt0 = ai.quranlab.tajweedformer.core.LiveInput.now() - buffer.size * 1000L / rate
+                            micN = 0
+                        }
+                        micN += buffer.size
+                        inner.live.takenAtMs = micAt0 + micN * 1000 / rate
+                        inner.append(buffer)
+                    }
                     if (inner.atLimit) {
                         // the take holds all it may: the microphone stops here (the capture closes below)
                         scope.launch { endBy(TajweedEvent.Ended.Reason.LIMIT) }
@@ -328,12 +358,15 @@ public class TajweedSession internal constructor(
         override fun interrupted() {
             if (stopped || paused) return
             paused = true
+            // 30.1: a stall from here until a chunk is handed out on time again
+            session?.inner?.live?.interruptions?.incrementAndGet()
             session?.eventChannel?.trySend(TajweedEvent.Interrupted(TajweedEvent.Interrupted.Cause.INTERRUPTION))
         }
 
         override fun resumed() {
             if (stopped || !paused) return
             paused = false
+            session?.inner?.live?.resumes?.incrementAndGet()
             resume.trySend(Unit)
         }
 
@@ -348,14 +381,20 @@ public class TajweedSession internal constructor(
     /** Feeds the take from samples the SDK already has (a sample clip, or the app's own array), then ends it. */
     internal fun feedFrom(samples: FloatArray, sampleRate: Int) {
         val fast = options.pace == TajweedSessionOptions.Pace.FAST
+        // 30.1 and 30.2 item 11: a clip read as fast as possible has no late chunk; how much of it is left
+        inner.live.source = if (fast) "fast" else "realtime"
+        inner.live.sourceSamples = samples.size.toLong()
         // real time: 20 ms pieces on the clock; fast: one chunk's audio a piece, as quickly as the engine takes them
         val piece = if (fast) maxOf(1, sampleRate * maxOf(recognizer.chunkMs, 160) / 1000) else maxOf(1, sampleRate / 50)
         feeder = scope.launch(Dispatchers.Default) {
             try {
                 val t0 = System.nanoTime()
                 var at = 0
+                val t0ms = t0 / 1_000_000
                 while (at < samples.size && isActive && !ending.get() && !inner.atLimit) {
                     val n = minOf(piece, samples.size - at)
+                    // 30.1: when this piece is due by the clip's schedule (a piece the engine held back is late)
+                    if (!fast) inner.live.takenAtMs = t0ms + (at + n) * 1000L / sampleRate
                     inner.append(samples, at, n)
                     at += n
                     if (!fast) {

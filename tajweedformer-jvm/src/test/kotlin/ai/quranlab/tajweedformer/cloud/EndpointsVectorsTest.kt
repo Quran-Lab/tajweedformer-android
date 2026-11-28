@@ -425,7 +425,8 @@ class EndpointsVectorsTest : ai.quranlab.tajweedformer.OpenChecked() {
             assertEquals("${c["name"]} ($route $st, ${c["standby"]})", want, got)
             n++
         }
-        assertEquals(42, n)
+        // contract 3ca913b: 54 (adca6f6: 42)
+        assertEquals(54, n)
     }
 
     // ------------------------------------------------------------------ downloads

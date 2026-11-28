@@ -159,10 +159,13 @@ class CoreLeaseTest : ai.quranlab.tajweedformer.OpenChecked() {
         val attest = api.seen.first { it.first == "/v1/attest" }.second!!
         assertEquals(setOf("platform", "bundle_id", "challenge", "install_key", "install_sign_key", "install_sig", "install_hw"), attest.keys)
         assertEquals(0.0, attest["install_hw"])
-        // the lease request: exactly 18.4.4's fields; `core` as the Core wrote it, `piece` included (R9: 0 without one)
+        // the lease request: exactly 18.4.4's fields; `core` as the Core wrote it, `piece` included (R9: 0 without one). SDK
+        // 4.0.5 (ATTEST_40 40.3): the desktop's keys have no hardware chain and there is no Play here, so the `att none`
+        // certificate goes with `unattested: unsupported`
         val req = api.seen.first { it.first == "/v1/model-key" }.second!!
         assertEquals(setOf("v", "platform", "install_cert", "install_key", "install_sign_key", "challenge", "install_sig", "model", "version",
-            "build", "key_id", "core"), req.keys)
+            "build", "key_id", "core", "unattested"), req.keys)
+        assertEquals("unsupported", req["unattested"])
         val core = req["core"] as Map<String, Any?>
         assertEquals(setOf("release", "target", "proof", "signals", "piece"), core.keys)
         assertEquals(0.0, core["piece"])
@@ -397,6 +400,19 @@ class CoreLeaseTest : ai.quranlab.tajweedformer.OpenChecked() {
         assertEquals("sdk_too_old", code(403, mapOf("error" to "sdk_too_old", "min_sdk" to "4.0.1")))
         assertEquals("server_rejected", code(403, mapOf("error" to "lease_integrity_failed", "why" to "core")))
         assertEquals("server_rejected", code(403, mapOf("error" to "lease_attestation_required")))
+        // SDK 4.0.5 (ERRORS_40 24.14): that refusal has the catalogue's words for the reason, with the Android fix (its
+        // `platforms`), not the generic key-and-app-id fix; its cause is lease, refused, 403, lease_attestation_required
+        val attest = try { l.request(pb.target, pb::roots); null } catch (f: LeaseFailure) { f.error }!!
+        @Suppress("UNCHECKED_CAST")
+        val words = ((Json.parse(String(ErrorCatalogue.bytes(), Charsets.UTF_8)) as Map<String, Any?>)["errors"] as List<Map<String, Any?>>)
+            .single { it["code"] == "server_rejected" }.let { (it["reasons"] as Map<String, Map<String, Any?>>).getValue("lease_attestation_required") }
+        assertEquals("server_rejected", attest.code)
+        assertEquals(words["message"], attest.message)
+        @Suppress("UNCHECKED_CAST")
+        assertEquals(((words["platforms"] as Map<String, Map<String, String>>).getValue("android")).getValue("fix"), attest.fix)
+        assertNotEquals(words["fix"], attest.fix)
+        assertNotEquals(TajweedError("server_rejected", mapOf("detail" to "some_other_refusal")).fix, attest.fix)
+        assertEquals(TajweedErrorCause("lease", "refused", 403, null, "lease_attestation_required"), attest.errorCause)
         assertEquals("download_failed", code(429, mapOf("error" to "rate_limited")))
         assertEquals("download_failed", code(503, mapOf("error" to "not_configured")))
         assertEquals(1, api.seen.count { it.first == "/v1/model-key" })

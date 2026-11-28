@@ -37,6 +37,9 @@ internal class ModelHost(
     val maxTakeMs: Long = TakeLimits.MAX_TAKE_MS,
     /** The accelerator of a context (R2: its program installed, the lease allows it), or null: the CPU only. */
     val accelerator: (String) -> ai.quranlab.tajweedformer.core.AcceleratorPlan? = { null },
+    /** SDK 4.0.5: the lease in force allows no accelerator program where this device would run one (21.6); `backend`
+     *  then says the reason `not_attested`. */
+    val notAttested: () -> Boolean = { false },
     val onClose: (TajweedModel) -> Unit = {},
 )
 
@@ -149,8 +152,9 @@ public class TajweedModel internal constructor(
             emptyList()
         }
 
-    /** The Backend the next Session will use: the CPU engine of the Core, or the accelerator once it passed its test. */
-    public val backend: TajweedBackend get() = recognizer?.backendChoice?.let { backendOf(it) } ?: TajweedBackend.CPU
+    /** The Backend the next Session will use: the CPU engine of the Core, or the accelerator once it passed its test.
+     *  SDK 4.0.5: on the CPU because the lease in force allows no accelerator program, its reason is `not_attested`. */
+    public val backend: TajweedBackend get() = recognizer?.backendChoice?.let { backendOf(it) } ?: cpu()
 
     internal fun backendFor(b: Backend): TajweedBackend =
         if (b == Backend.NPU) TajweedBackend.ofChunk(b, host.soc) else recognizer?.backendChoice?.takeIf { it.reason == "failover" }?.let { backendOf(it) } ?: TajweedBackend.CPU
@@ -158,8 +162,11 @@ public class TajweedModel internal constructor(
     private fun backendOf(c: BackendChoice): TajweedBackend = when {
         c.backend == Backend.NPU -> TajweedBackend.ofChunk(Backend.NPU, host.soc)
         c.reason == "failover" -> TajweedBackend.DEMOTED
-        else -> TajweedBackend.CPU
+        else -> cpu()
     }
+
+    private fun cpu(): TajweedBackend =
+        if (try { host.notAttested() } catch (_: Exception) { false }) TajweedBackend.NOT_ATTESTED else TajweedBackend.CPU
 
     /**
      * A Session fed by the SDK's microphone. Asks for the microphone permission when it has to (the error is

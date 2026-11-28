@@ -124,4 +124,7 @@ internal class ClientPlatform(
     val coreClock: Pair<() -> Long, () -> Long>? = null,
     /** Removes a folder and everything in it; false when something could not be removed (tests make it fail). */
     val deleteTree: (File) -> Boolean = { f -> f.deleteRecursively() },
+    /** SDK 4.0.5: battery saver, the battery's level and charging, the thermal status
+     *  (Android: PowerManager and BatteryManager); the desktop JVM: none known, nominal. */
+    val liveConditions: () -> ai.quranlab.tajweedformer.core.LiveConditions = { ai.quranlab.tajweedformer.core.LiveConditions() },
 )

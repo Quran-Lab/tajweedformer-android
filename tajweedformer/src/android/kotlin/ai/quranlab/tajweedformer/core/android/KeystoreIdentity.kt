@@ -5,6 +5,7 @@ import ai.quranlab.tajweedformer.core.Core
 import ai.quranlab.tajweedformer.core.InstallIdentity
 import ai.quranlab.tajweedformer.core.P256
 import ai.quranlab.tajweedformer.core.StateVault
+import ai.quranlab.tajweedformer.core.StickyBootId
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -126,6 +127,30 @@ internal class KeystoreIdentity(private val context: Context, private val dir: F
         val chain = ks.getCertificateChain(alias)?.map { it.encoded } ?: emptyList()
         val spki = ks.getCertificate(alias).publicKey.encoded
         AgreementKey(alias, spki, rsa, chain, hardware = inSecureHardware(ks, alias, rsa), strongBox = strongBox)
+    }
+
+    /** SDK 4.0.5: an agreement key [prepare] made and not yet judged, with its chain as the
+     *  Keystore keeps it (the same chain is sent again while its challenge is fresh); null when the Keystore has none. */
+    override fun prepared(alias: String): AgreementKey? = synchronized(lock) {
+        if (!alias.startsWith(AGREE_PREFIX)) return null
+        try {
+            val ks = store()
+            val cert = ks.getCertificate(alias) ?: return null
+            val rsa = cert.publicKey.algorithm == KeyProperties.KEY_ALGORITHM_RSA
+            val chain = ks.getCertificateChain(alias)?.map { it.encoded } ?: emptyList()
+            AgreementKey(alias, cert.publicKey.encoded, rsa, chain, hardware = inSecureHardware(ks, alias, rsa), strongBox = inStrongBox(ks, alias, rsa))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Whether the Keystore says the key lives in StrongBox (API 31's security level; false where it cannot say). */
+    private fun inStrongBox(ks: KeyStore, alias: String, rsa: Boolean): Boolean = Build.VERSION.SDK_INT >= 31 && try {
+        val k = ks.getKey(alias, null) as PrivateKey
+        KeyFactory.getInstance(if (rsa) KeyProperties.KEY_ALGORITHM_RSA else KeyProperties.KEY_ALGORITHM_EC, STORE)
+            .getKeySpec(k, KeyInfo::class.java).securityLevel == KeyProperties.SECURITY_LEVEL_STRONGBOX
+    } catch (_: Exception) {
+        false
     }
 
     /** What the Keystore says of where the key lives (KeyInfo): TEE or StrongBox, or software. */
@@ -263,7 +288,12 @@ internal class KeystoreStateVault(private val dir: File) : StateVault {
     }
 }
 
-/** The boot's id for the Core's clock (18.4.7): SHA-256 of `Settings.Global.BOOT_COUNT`, read once per process. */
+/**
+ * The boot's id for the Core's clock (18.4.7): SHA-256 of `Settings.Global.BOOT_COUNT`, read once per process. Without
+ * a count, the boot's start to the minute is a guess a wall clock change moves without a reboot, and Core c3 adds the
+ * whole uptime at each change (the fault of 11-25): that id is kept across launches while the boot clock goes on
+ * (SDK 4.0.5, spec fix 17, [StickyBootId]). A Core of spec fix 17 reads no boot id.
+ */
 internal object BootId {
     fun read(context: Context): ByteArray {
         val count = try {
@@ -271,11 +301,13 @@ internal object BootId {
         } catch (_: Exception) {
             -1
         }
-        val text = if (count >= 0) "boot-count:$count" else {
-            // no count: the boot's start, to the minute, from the two clocks (a wall clock change looks like a reboot,
-            // which can only end a lease early, never lengthen it)
-            "boot-at:${(System.currentTimeMillis() - android.os.SystemClock.elapsedRealtime()) / 60_000}"
+        if (count >= 0) return sha256("boot-count:$count")
+        val file = java.io.File(java.io.File(context.noBackupFilesDir, "quranlab"), "core/boot-id")
+        return StickyBootId.process(file, android.os.SystemClock.elapsedRealtime()) {
+            sha256("boot-at:${(System.currentTimeMillis() - android.os.SystemClock.elapsedRealtime()) / 60_000}")
         }
-        return java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
     }
+
+    private fun sha256(text: String): ByteArray =
+        java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
 }

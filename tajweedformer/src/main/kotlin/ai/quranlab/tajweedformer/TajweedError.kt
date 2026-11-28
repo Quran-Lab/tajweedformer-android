@@ -160,19 +160,33 @@ internal fun reachedApp(e: Throwable?) {
 /**
  * The error catalogue shared by the four SDKs (`errors.json` of the SDK 3.0.0 contract), embedded byte for byte as a
  * resource; a test fails when the copy differs from the contract's file. `message` and `fix` may hold `{placeholders}`.
+ * SDK 4.0.5 (ERRORS_40 24.14): a reason may name a fix per platform (`platforms`); this SDK shows [PLATFORM]'s.
  */
 internal object ErrorCatalogue {
     const val RESOURCE = "/ai/quranlab/tajweedformer/errors.json"
+
+    /** The platform whose fix a reason's `platforms` gives this SDK (24.14 item 1: the Android SDK's). */
+    const val PLATFORM = "android"
 
     /** The embedded file's bytes. */
     fun bytes(): ByteArray = ErrorCatalogue::class.java.getResourceAsStream(RESOURCE)?.use { it.readBytes() }
         ?: throw IllegalStateException("the error catalogue $RESOURCE is not in the SDK")
 
-    /** An entry's words, and its `reasons`: other words for the same code, by what the error's detail is. */
-    private class Entry(val message: String, val fix: String, val reasons: Map<String, Entry> = emptyMap())
+    /** An entry's words, its `reasons` (other words for the same code, by what the error's detail is) and, for a
+     *  reason, the fix of each platform it names (`platforms`). */
+    private class Entry(val message: String, val fix: String, val reasons: Map<String, Entry> = emptyMap(),
+                        val platforms: Map<String, String> = emptyMap())
 
     private val docsBase: String
     private val entries: Map<String, Entry>
+
+    private fun reasonsOf(o: Map<*, *>): Map<String, Entry> = (o["reasons"] as? Map<*, *>)?.entries?.associate { (k, v) ->
+        val r = v as Map<*, *>
+        val platforms = (r["platforms"] as? Map<*, *>)?.entries?.mapNotNull { (p, x) ->
+            ((x as? Map<*, *>)?.get("fix") as? String)?.let { p as String to it }
+        }?.toMap() ?: emptyMap()
+        k as String to Entry(r["message"] as String, r["fix"] as String, platforms = platforms)
+    } ?: emptyMap()
 
     init {
         var base = "https://sdk.quranlab.ai/docs/errors#"
@@ -182,11 +196,7 @@ internal object ErrorCatalogue {
             (root["docs_base"] as? String)?.let { base = it }
             for (e in root["errors"] as List<*>) {
                 val o = e as Map<*, *>
-                val reasons = (o["reasons"] as? Map<*, *>)?.entries?.associate { (k, v) ->
-                    val r = v as Map<*, *>
-                    k as String to Entry(r["message"] as String, r["fix"] as String)
-                } ?: emptyMap()
-                m[o["code"] as String] = Entry(o["message"] as String, o["fix"] as String, reasons)
+                m[o["code"] as String] = Entry(o["message"] as String, o["fix"] as String, reasonsOf(o))
             }
         } catch (_: Exception) {
             // without its catalogue an error still carries its code
@@ -215,7 +225,11 @@ internal object ErrorCatalogue {
 
     fun message(code: String, params: Map<String, String>): String = words(code, params)?.let { fill(it.message, params) } ?: code
 
-    fun fix(code: String, params: Map<String, String>): String = words(code, params)?.let { fill(it.fix, params) } ?: ""
+    fun fix(code: String, params: Map<String, String>): String = fix(code, params, PLATFORM)
+
+    /** The fix on [platform] (24.14 item 1): the reason's fix for that platform when it names one, else its own. */
+    fun fix(code: String, params: Map<String, String>, platform: String): String =
+        words(code, params)?.let { fill(it.platforms[platform] ?: it.fix, params) } ?: ""
 
     fun docs(code: String): String = docsBase + code
 }

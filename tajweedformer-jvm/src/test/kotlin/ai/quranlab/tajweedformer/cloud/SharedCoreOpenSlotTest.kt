@@ -420,12 +420,12 @@ class SharedCoreOpenSlotTest : ai.quranlab.tajweedformer.OpenChecked() {
     }
 
     /** [body] on a thread of its own named [name]: what it returned or threw, and how long it took (ms). */
-    private fun onThread(name: String, body: () -> Any?): Pair<Any?, Long> {
+    private fun onThread(name: String, guardMs: Long = 60_000, body: () -> Any?): Pair<Any?, Long> {
         val out = java.util.concurrent.atomic.AtomicReference<Any?>()
         val t0 = System.nanoTime()
         val t = Thread({ out.set(try { body() } catch (x: Throwable) { x }) }, name)
         t.start()
-        t.join(60_000)
+        t.join(guardMs)
         return out.get() to (System.nanoTime() - t0) / 1_000_000
     }
 
@@ -453,28 +453,43 @@ class SharedCoreOpenSlotTest : ai.quranlab.tajweedformer.OpenChecked() {
         }
     }
 
-    /** A sync open off the main looper waits (blocking, at most 3 s) for the closed Client's model to close, then opens. */
+    /**
+     * A sync open off the main looper waits (blocking) for the closed Client's model to close, then opens. What is
+     * checked is the order of events: the open is seen waiting in the registry, A's model is let go, and only then does
+     * the open return, with a model. The wait's 3 s bound is a hang guard here ([OpenWait.boundMs]): on a loaded machine
+     * A's close can take longer than the bound, which is theWaitRunsOutAfterThreeSeconds's case, not this one's.
+     */
     @Test
     fun aSyncOpenOffTheMainLooperWaitsAndOpens() = runBlocking<Unit> {
         withTimeout(600_000) {
             val late = lateModel()
+            val bound = OpenWait.boundMs
+            OpenWait.boundMs = 300_000
             try {
                 val pb = buildOf(late.b)
+                val released = java.util.concurrent.atomic.AtomicBoolean(false)
                 val release = launch(Dispatchers.IO) {
-                    delay(1_000)
-                    // the sync open reaches the wait (seconds on a busy machine), and is let go from there
-                    val until = System.nanoTime() + 60_000_000_000L
+                    // the sync open reaches the wait, and is let go from there
+                    val until = System.nanoTime() + 300_000_000_000L
                     while (!blockedInTheWait() && System.nanoTime() < until) delay(50)
                     assertTrue("the sync open waits in the registry", blockedInTheWait())
+                    released.set(true)
                     late.end()
                 }
-                val (got, ms) = withContext(Dispatchers.IO) { onThread("test-background") { pb.open(pb.manifest.defaultContext, 1, 16_000, 0) } }
-                (got as? ai.quranlab.tajweedformer.core.CoreModel)?.let { pb.closed(it) }
+                val (got, ms) = withContext(Dispatchers.IO) {
+                    onThread("test-background", 300_000) {
+                        val m = pb.open(pb.manifest.defaultContext, 1, 16_000, 0)
+                        m to released.get()
+                    }
+                }
+                val opened = (got as? Pair<*, *>)?.first
+                (opened as? ai.quranlab.tajweedformer.core.CoreModel)?.let { pb.closed(it) }
                 release.join()
                 println("a sync open off the main looper: ${(got as? TajweedError)?.let { "${it.code} ${it.errorCause}" } ?: "opened"} after $ms ms")
-                assertTrue("opened after the wait: $got", got is ai.quranlab.tajweedformer.core.CoreModel)
-                assertTrue("it waited for A's model: $ms ms", ms >= 900)
+                assertTrue("opened after the wait: $got", opened is ai.quranlab.tajweedformer.core.CoreModel)
+                assertEquals("it returned only after A's model was let go", true, (got as Pair<*, *>).second)
             } finally {
+                OpenWait.boundMs = bound
                 late.held.go.countDown()
             }
         }

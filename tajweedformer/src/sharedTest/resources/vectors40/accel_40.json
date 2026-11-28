@@ -1,6 +1,6 @@
 {
  "format": "quranlab.accel-40-vectors/1",
- "about": "SDK 4.0: the accelerator (ACCEL_40.md, section 21; tools/accel40.py). reasons: the promotions entry's reasons in the order of the server's p3 doubles (the first before_4 are every earlier SDK's; an earlier SDK's body naming another is refused). promotions.accepted and .refused: one promotions entry of a 4.0 body; a refused entry names the first field refused, as a path inside the entry (the server answers 400 with body.promotions[<i>].<field>). speed: 21.1 (configured: flags.accel_min_speedup as the config carried it, null when absent). config: the CONFIG KV value of flags.accel_min_speedup (\"absent\": no such key), what a 4.0 config's flags carry (null: left out) and the speedup the SDK then requires; no earlier config ever carries it. sdk_reads: a value as an SDK may find it in a config and what it uses (\"inf\" stands for a number that is not finite). crash.accepted and .refused: detail.crash of a 4.0 promotion_failed report; a refused one names its field. incidents: what the server opens for a production promotion_failed report (rule null: stored, never an incident; severity null: it takes 5 reports of one device, OS and revision).",
+ "about": "SDK 4.0: the accelerator (ACCEL_40.md, section 21; tools/accel40.py). reasons: the promotions entry's reasons in the order of the server's p3 doubles (the first before_4 are every earlier SDK's; an earlier SDK's body naming another is refused). promotions.accepted and .refused: one promotions entry of a 4.0 body; a refused entry names the first field refused, as a path inside the entry (the server answers 400 with body.promotions[<i>].<field>). speed: 21.1 (configured: flags.accel_min_speedup as the config carried it, null when absent). config: the CONFIG KV value of flags.accel_min_speedup (\"absent\": no such key), what a 4.0 config's flags carry (null: left out) and the speedup the SDK then requires; no earlier config ever carries it. sdk_reads: a value as an SDK may find it in a config and what it uses (\"inf\" stands for a number that is not finite). crash.accepted and .refused: detail.crash of a 4.0 promotion_failed report; a refused one names its field. incidents: what the server opens for a production promotion_failed report (rule null: stored, never an incident; severity null: it takes 5 reports of one device, OS and revision). not_now: 21.7, its keys in the order of the server's p2 doubles (p2_doubles, counted from 1), taken from SDK `from` on; a run runs a cut stage again at most again_max times. Each case is one promotions entry in a body of SDK `sdk`: field null when the server takes it, with p2 the two doubles it writes; else the first field refused, as in promotions.refused (a 4.0 body before `from` answers 400 body.promotions[<i>].not_now: from SDK 4.0.5).",
  "reasons": {
   "order": [
    "network",
@@ -20,7 +20,8 @@
    "slower_than_cpu",
    "firmware",
    "dispatch",
-   "interrupted"
+   "interrupted",
+   "not_attested"
   ],
   "before_4": 14
  },
@@ -96,13 +97,26 @@
     }
    },
    {
+    "name": "apple 4.0.5: a lease that does not allow accelerator programs (an install not attested): no attempt, the reason once",
+    "entry": {
+     "backend": "ane",
+     "revision": "4.0.0",
+     "build": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+     "context": "c16_l64",
+     "attempts": 0,
+     "reasons": {
+      "not_attested": 1
+     }
+    }
+   },
+   {
     "name": "every reason at once, and the list at its bounds (8 items, 0.1 and 60000 ms)",
     "entry": {
      "backend": "ane",
      "revision": "4.0.0",
      "build": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
      "context": "c16_l64",
-     "attempts": 18,
+     "attempts": 19,
      "reasons": {
       "network": 1,
       "storage": 1,
@@ -121,7 +135,8 @@
       "slower_than_cpu": 1,
       "firmware": 1,
       "dispatch": 1,
-      "interrupted": 1
+      "interrupted": 1,
+      "not_attested": 1
      },
      "slower_than_cpu": [
       {
@@ -1035,5 +1050,286 @@
    "rule": "accel_promotion_failures",
    "severity": null
   }
- ]
+ ],
+ "not_now": {
+  "keys": [
+   "locked",
+   "background"
+  ],
+  "from": "4.0.5",
+  "again_max": 3,
+  "p2_doubles": [
+   15,
+   16
+  ],
+  "cases": [
+   {
+    "name": "the lock cut a compile twice and the app's leaving cut its load once; the same attempt then promoted",
+    "sdk": "4.0.5",
+    "entry": {
+     "backend": "ane",
+     "revision": "4.0.0",
+     "build": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+     "context": "c16_l64",
+     "attempts": 1,
+     "promoted": 1,
+     "compile_ms": {
+      "le_15000": 1
+     },
+     "speedup": {
+      "le_3": 1
+     },
+     "not_now": {
+      "locked": 2,
+      "background": 1
+     }
+    },
+    "field": null,
+    "p2": [
+     2,
+     1
+    ]
+   },
+   {
+    "name": "a run whose compile the lock cut 4 times: run again 3 times, the 4th cut ends the run; no attempt ended",
+    "sdk": "4.0.5",
+    "entry": {
+     "backend": "ane",
+     "revision": "4.0.0",
+     "build": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+     "context": "c16_l64",
+     "attempts": 0,
+     "not_now": {
+      "locked": 4
+     }
+    },
+    "field": null,
+    "p2": [
+     4,
+     0
+    ]
+   },
+   {
+    "name": "the load of a promoted key at a start, cut by the app's leaving: the key stays promoted",
+    "sdk": "4.0.5",
+    "entry": {
+     "backend": "ane",
+     "revision": "4.0.0",
+     "build": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+     "context": "c16_l64",
+     "attempts": 0,
+     "not_now": {
+      "background": 1
+     }
+    },
+    "field": null,
+    "p2": [
+     0,
+     1
+    ]
+   },
+   {
+    "name": "an empty object (an SDK leaves it out; taken all the same)",
+    "sdk": "4.0.5",
+    "entry": {
+     "backend": "ane",
+     "revision": "4.0.0",
+     "build": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+     "context": "c16_l64",
+     "attempts": 1,
+     "not_now": {}
+    },
+    "field": null,
+    "p2": [
+     0,
+     0
+    ]
+   },
+   {
+    "name": "both counts at the bound",
+    "sdk": "4.0.5",
+    "entry": {
+     "backend": "ane",
+     "revision": "4.0.0",
+     "build": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+     "context": "c16_l64",
+     "attempts": 1,
+     "not_now": {
+      "locked": 10000000,
+      "background": 10000000
+     }
+    },
+    "field": null,
+    "p2": [
+     10000000,
+     10000000
+    ]
+   },
+   {
+    "name": "a later SDK",
+    "sdk": "4.1.0",
+    "entry": {
+     "backend": "ane",
+     "revision": "4.0.0",
+     "build": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+     "context": "c16_l64",
+     "attempts": 1,
+     "not_now": {
+      "locked": 1
+     }
+    },
+    "field": null,
+    "p2": [
+     1,
+     0
+    ]
+   },
+   {
+    "name": "SDK 4.0.4: from 4.0.5 only",
+    "sdk": "4.0.4",
+    "entry": {
+     "backend": "ane",
+     "revision": "4.0.0",
+     "build": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+     "context": "c16_l64",
+     "attempts": 1,
+     "not_now": {
+      "locked": 1
+     }
+    },
+    "field": "not_now",
+    "p2": null
+   },
+   {
+    "name": "SDK 4.0.0: from 4.0.5 only",
+    "sdk": "4.0.0",
+    "entry": {
+     "backend": "ane",
+     "revision": "4.0.0",
+     "build": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+     "context": "c16_l64",
+     "attempts": 1,
+     "not_now": {
+      "background": 1
+     }
+    },
+    "field": "not_now",
+    "p2": null
+   },
+   {
+    "name": "SDK 3.1.5: not in its closed schema",
+    "sdk": "3.1.5",
+    "entry": {
+     "backend": "ane",
+     "revision": "4.0.0",
+     "build": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+     "context": "c16_l64",
+     "attempts": 1,
+     "not_now": {
+      "locked": 1
+     }
+    },
+    "field": "not_now",
+    "p2": null
+   },
+   {
+    "name": "a key outside the two",
+    "sdk": "4.0.5",
+    "entry": {
+     "backend": "ane",
+     "revision": "4.0.0",
+     "build": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+     "context": "c16_l64",
+     "attempts": 1,
+     "not_now": {
+      "locked": 1,
+      "thermal": 1
+     }
+    },
+    "field": "not_now.thermal",
+    "p2": null
+   },
+   {
+    "name": "a count that is not an integer",
+    "sdk": "4.0.5",
+    "entry": {
+     "backend": "ane",
+     "revision": "4.0.0",
+     "build": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+     "context": "c16_l64",
+     "attempts": 1,
+     "not_now": {
+      "locked": 1.5
+     }
+    },
+    "field": "not_now.locked",
+    "p2": null
+   },
+   {
+    "name": "a negative count",
+    "sdk": "4.0.5",
+    "entry": {
+     "backend": "ane",
+     "revision": "4.0.0",
+     "build": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+     "context": "c16_l64",
+     "attempts": 1,
+     "not_now": {
+      "background": -1
+     }
+    },
+    "field": "not_now.background",
+    "p2": null
+   },
+   {
+    "name": "a count past 10,000,000",
+    "sdk": "4.0.5",
+    "entry": {
+     "backend": "ane",
+     "revision": "4.0.0",
+     "build": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+     "context": "c16_l64",
+     "attempts": 1,
+     "not_now": {
+      "locked": 10000001
+     }
+    },
+    "field": "not_now.locked",
+    "p2": null
+   },
+   {
+    "name": "a count as a boolean",
+    "sdk": "4.0.5",
+    "entry": {
+     "backend": "ane",
+     "revision": "4.0.0",
+     "build": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+     "context": "c16_l64",
+     "attempts": 1,
+     "not_now": {
+      "locked": true
+     }
+    },
+    "field": "not_now.locked",
+    "p2": null
+   },
+   {
+    "name": "a list, not an object",
+    "sdk": "4.0.5",
+    "entry": {
+     "backend": "ane",
+     "revision": "4.0.0",
+     "build": "4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b",
+     "context": "c16_l64",
+     "attempts": 1,
+     "not_now": [
+      2,
+      1
+     ]
+    },
+    "field": "not_now",
+    "p2": null
+   }
+  ]
+ }
 }

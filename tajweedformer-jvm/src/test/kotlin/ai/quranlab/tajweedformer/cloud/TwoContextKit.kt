@@ -42,10 +42,47 @@ internal class TwoContextKit : AutoCloseable {
     /** How often the SDK asked the platform for the connection. */
     val connectionAsked = java.util.concurrent.atomic.AtomicInteger()
 
-    val network = NetworkPolicy {
-        connectionAsked.incrementAndGet()
-        connection
+    /** The SDK's network-back callbacks (40.2 item 4) of the clients made here. */
+    private val watchers = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+
+    val network = object : NetworkPolicy {
+        override fun connection(): String {
+            connectionAsked.incrementAndGet()
+            return connection
+        }
+
+        override fun watch(onUsable: () -> Unit): () -> Unit {
+            watchers += onUsable
+            return { watchers -= onUsable }
+        }
     }
+
+    /** The platform's network turns usable again (ConnectivityManager's callback on Android). */
+    fun networkBack() = watchers.forEach { it() }
+
+    /** SDK 4.0.5: the `att` of the install certificates the attest gives (`none`, `play`, `keyattest`). */
+    @Volatile var attestAtt = "none"
+
+    /** The install's attest (`POST /v1/attest` with install keys) gets no answer while this is set (a network moment). */
+    @Volatile var attestOffline = false
+
+    /** Every attest with install keys the clients sent, answered or not (its body), in order. */
+    private val attests = java.util.concurrent.CopyOnWriteArrayList<Map<String, Any?>>()
+
+    /** The bodies of every attest with install keys the clients sent, answered or not, in order. */
+    fun attestBodies(): List<Map<String, Any?>> = attests.toList()
+
+    /** The `install_key` of every attest with install keys, in order. */
+    fun attestKeys(): List<String> = attests.mapNotNull { it["install_key"] as? String }
+
+    /** The lease's `iat` and `exp` in place of the kit's own times (unix seconds); null: the kit's. */
+    @Volatile var leaseTimes: (() -> Pair<Long, Long>)? = null
+
+    /** Play Integrity fails with this code (`NETWORK_ERROR`, ...) while it is set; null: the stand-in's Play answers. */
+    @Volatile var playFails: String? = null
+
+    /** A server without 40.7 item 2: `unattested` on a lease request is `400 invalid_body`. */
+    @Volatile var unattestedRefused = false
 
     init {
         val src = File(javaClass.getResource("/two_context_build/manifest.json")!!.toURI()).parentFile
@@ -66,13 +103,28 @@ internal class TwoContextKit : AutoCloseable {
             if (b == null || !b.containsKey("install_key")) null else {
                 val ik = unb64u(b["install_key"] as String)
                 val sk = unb64u(b["install_sign_key"] as String)
-                StubQlab.Reply.json(200, mapOf("token" to stub.token(false), "expires_in" to 86_400, "attested" to false,
-                    "install_cert" to ProtectedKit.cert("android:${stub.appId}", "android", keyId, hex(sha256(ik)), hex(sha256(sk)), att = "none",
+                // the stand-in judges the evidence: Play's token or a chain makes [attestAtt], nothing makes `att none`
+                val att = if (b.containsKey("integrity_token") || b.containsKey("key_attestation")) attestAtt else "none"
+                StubQlab.Reply.json(200, mapOf("token" to stub.token(att != "none"), "expires_in" to 86_400, "attested" to (att != "none"),
+                    "install_cert" to ProtectedKit.cert("android:${stub.appId}", "android", keyId, hex(sha256(ik)), hex(sha256(sk)), att = att,
                         hw = 0, iat = now(), exp = now() + 30L * 86_400, recheck = 0)))
             }
         }
+        // the install's attest without an answer while [attestOffline]
+        val before = stub.offlineFor
+        stub.offlineFor = { r ->
+            val install = r.method == "POST" && r.url.endsWith("/v1/attest") && r.body?.let { String(it).contains("\"install_key\"") } == true
+            @Suppress("UNCHECKED_CAST")
+            if (install) attests += ai.quranlab.tajweedformer.Json.parse(String(r.body!!)) as Map<String, Any?>
+            (attestOffline && install) || before?.invoke(r) == true
+        }
         stub.overrides["/v1/model-key"] = { n, q ->
-            leaseReply?.invoke(n) ?: leaseAnswer(q)
+            // 40.7 item 2: `unattested` only with an `att none` certificate (and not at all on a server without it)
+            val un = q.json?.get("unattested")
+            val att = (q.json?.get("install_cert") as? String)?.let { ai.quranlab.tajweedformer.core.InstallCert.parse(it)?.att }
+            if (un != null && (unattestedRefused || att != "none" || un !in setOf("unsupported", "extension", "no_team", "apple_unavailable", "play_unavailable"))) {
+                StubQlab.Reply.json(400, mapOf("error" to "invalid_body", "message" to "json.unattested"))
+            } else leaseReply?.invoke(n) ?: leaseAnswer(q)
         }
     }
 
@@ -82,12 +134,19 @@ internal class TwoContextKit : AutoCloseable {
     /** Seconds from a lease's `iat` to its `refresh_after` (0: due at once). */
     @Volatile var refreshAfterS = 43_200L
 
+    /** Seconds from a lease's `iat` to its `exp`: a lease that lapses soon (38.5). */
+    @Volatile var leaseLifeS = 86_400L
+
+    /** How long before the answer the lease's `iat` is (s). */
+    @Volatile var leaseIatAgoS = 60L
+
     private fun leaseAnswer(q: StubQlab.Seen): StubQlab.Reply {
         run {
             val b = q.json!!
             val ik = unb64u(b["install_key"] as String)
-            val iat = now() - 60
-            val exp = iat + 86_400
+            val times = leaseTimes?.invoke()
+            val iat = times?.first ?: (now() - leaseIatAgoS)
+            val exp = times?.second ?: (iat + leaseLifeS)
             val lease = ProtectedKit.lease(ProtectedKit.LeaseFields(flags = leaseFlags, iat = iat, exp = exp, refreshAfter = iat + refreshAfterS,
                 keyId = hex(manifest.encryption!!.keyId), build = hex(b["build"] as String), installHash = sha256(ik),
                 model = b["model"] as String, version = b["version"] as String), ik)
@@ -110,16 +169,20 @@ internal class TwoContextKit : AutoCloseable {
 
     /**
      * A Client of this install. [soc] and a dispatch library for it: the accelerator gate fetches the build's program
-     * for that SoC (the test build has one for tensor_g4); [downloads]: the platform's background job.
+     * for that SoC (the test build has one for tensor_g4); [downloads]: the platform's background job; [autoLaunch]: the
+     * Client's own start (the launch, and the resume of an owed download, 38.5), which the tests otherwise drive.
      */
     fun client(engine: ai.quranlab.tajweedformer.TajweedEngineFactory = CountingEngines(), soc: String? = null,
-               downloads: BackgroundDownloads? = null): TajweedClient {
-        val ep = Endpoints.mapped(listOf(api), listOf(cdn), mapOf(api to stub.base, cdn to served.url))
-        val platform = ClientPlatform(cloud = stub.environment(storage), apiUrl = stub.base, endpoints = ep,
+               downloads: BackgroundDownloads? = null, appVersion: String = "3.1", appBuild: String? = null,
+               autoLaunch: Boolean = false, apiHosts: List<String> = listOf(api)): TajweedClient {
+        // [apiHosts]: the `api` role's hosts (28.1's names), every one answered by the stand-in
+        val ep = Endpoints.mapped(apiHosts, listOf(cdn), apiHosts.associateWith { stub.base } + mapOf(cdn to served.url))
+        val play = IntegrityProvider { h, n -> playFails?.let { throw IntegrityFailure(it) } ?: stub.play(h, n) }
+        val platform = ClientPlatform(cloud = stub.environment(storage, integrity = play, appVersion = appVersion, appBuild = appBuild), apiUrl = stub.base, endpoints = ep,
             trustedKeys = listOf(stub.publicKey, ProtectedKit.signerPublic), engine = engine, modelRetry = RetryPlan.NONE,
             network = network, soc = soc, downloads = downloads,
             dispatch = { s -> DispatchLibrary.Resolution(DispatchLibrary.Folder(temp(), "libedgetpu_litert.so", "lib:test:$s", false), null) })
-        return TajweedClient(stub.key, TajweedClientOptions(), platform, autoLaunch = false)
+        return TajweedClient(stub.key, TajweedClientOptions(), platform, autoLaunch = autoLaunch)
     }
 
     /**

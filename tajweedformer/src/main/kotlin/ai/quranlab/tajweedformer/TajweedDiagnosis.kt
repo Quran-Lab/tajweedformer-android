@@ -68,7 +68,12 @@ public class TajweedDiagnosis internal constructor(
         "config" to config,
         "model" to (if (modelVersion == null || modelBuild == null) null else linkedMapOf("version" to modelVersion, "build" to modelBuild, "verified" to modelVerified)),
         "context" to context,
-        "backend" to backend?.let { b -> linkedMapOf("kind" to b.kind.name.lowercase(), "name" to b.name, "stage" to b.stage.name.lowercase(), "reason" to b.reason) },
+        "backend" to backend?.let { b ->
+            linkedMapOf<String, Any?>("kind" to b.kind.name.lowercase(), "name" to b.name, "stage" to b.stage.name.lowercase(), "reason" to b.reason).apply {
+                // SDK 4.0.5: the process's live promotions, once one started (last, no identifier, no time)
+                ai.quranlab.tajweedformer.core.LiveDiagnosis.json()?.let { put("live", it) }
+            }
+        },
         "microphone" to microphone,
         "storage" to storage,
         "lastError" to lastError,

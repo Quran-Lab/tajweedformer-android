@@ -46,7 +46,13 @@
    8,
    16
   ],
-  "max_config_hosts": 8
+  "max_config_hosts": 8,
+  "hedge_connect_s": 5,
+  "hedge_status_s": 10,
+  "budget_s": 30,
+  "address_s": 10,
+  "models_hedge_s": 1.5,
+  "no_progress_s": 60
  },
  "web_frame_schedule": [
   {
@@ -3662,6 +3668,1628 @@
     "cdn-g.tajweedformer.com",
     "cdn-a.tajweedformer.com"
    ]
+  }
+ ],
+ "hedges_are": "28.12, the hedged connect, on a clock of seconds from the request's start. kind connect: the platform sees the connect (Android, C); kind status: it does not (Apple, a browser, Node). Per host: connect_s (its connect ends this long after its start; absent: never), fail_s and why (it fails then instead), answer (what it answers once the request is sent on it; absent: the route's taken answer), answer_s (from the request sent on a connection to its status; absent: 0.2), probe (a health probe's answer; absent: 200; the probe answers 0.1 s after its connect). t and p_before: the request's time and P before it (28.3 item 1). starts: each attempt (connect, request or probe); sent: where the request's bytes went; class, by, at_s: how it ended; first_reason: the first host's 24.3 reason when it did not end the request; failover: the silent report; p_after; before: 28.3 item 6 of 4.0.5 and earlier (5 s to connect, 10 s to the status, one host at a time). models cases leave out 34.4's second request at 1.5 s (a replay sets 34.4's HEDGE_S past the case)",
+ "hedges": [
+  {
+   "name": "the first host connects at 7 s, the others never: taken at 7.2 s (4.0.5: unreachable at 20 s)",
+   "kind": "connect",
+   "role": "api",
+   "route": "challenge",
+   "p_before": "api.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "api.quranlab.ai": {
+     "connect_s": 7
+    },
+    "api-b.tajweedformer.com": {},
+    "api-g.tajweedformer.com": {},
+    "api-a.tajweedformer.com": {}
+   },
+   "starts": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 5.0,
+     "as": "connect"
+    }
+   ],
+   "sent": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 7.0
+    }
+   ],
+   "class": "taken",
+   "by": "api.quranlab.ai",
+   "at_s": 7.2,
+   "fallback": true,
+   "failover": null,
+   "first_reason": null,
+   "p_after": "api.quranlab.ai",
+   "before": {
+    "class": "unreachable",
+    "by": null,
+    "at_s": 20.0
+   }
+  },
+  {
+   "name": "every connect takes 12 s: the first host, started first, connects first",
+   "kind": "connect",
+   "role": "api",
+   "route": "attest",
+   "p_before": "api.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "api.quranlab.ai": {
+     "connect_s": 12
+    },
+    "api-b.tajweedformer.com": {
+     "connect_s": 12
+    },
+    "api-g.tajweedformer.com": {
+     "connect_s": 12
+    },
+    "api-a.tajweedformer.com": {
+     "connect_s": 12
+    }
+   },
+   "starts": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 5.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-g.tajweedformer.com",
+     "at_s": 10.0,
+     "as": "connect"
+    }
+   ],
+   "sent": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 12.0
+    }
+   ],
+   "class": "taken",
+   "by": "api.quranlab.ai",
+   "at_s": 12.2,
+   "fallback": true,
+   "failover": null,
+   "first_reason": null,
+   "p_after": "api.quranlab.ai",
+   "before": {
+    "class": "unreachable",
+    "by": null,
+    "at_s": 20.0
+   }
+  },
+  {
+   "name": "the first host slow (9 s), the second fast: the second carries from 5.3 s, the first is closed with no byte",
+   "kind": "connect",
+   "role": "api",
+   "route": "model-key",
+   "p_before": "api.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "api.quranlab.ai": {
+     "connect_s": 9
+    },
+    "api-b.tajweedformer.com": {
+     "connect_s": 0.3
+    },
+    "api-g.tajweedformer.com": {},
+    "api-a.tajweedformer.com": {}
+   },
+   "starts": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 5.0,
+     "as": "connect"
+    }
+   ],
+   "sent": [
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 5.3
+    }
+   ],
+   "class": "taken",
+   "by": "api-b.tajweedformer.com",
+   "at_s": 5.5,
+   "fallback": true,
+   "failover": {
+    "from": "api.quranlab.ai",
+    "to": "api-b.tajweedformer.com",
+    "reason": "connect_timeout"
+   },
+   "first_reason": "connect_timeout",
+   "p_after": "api-b.tajweedformer.com",
+   "before": {
+    "class": "taken",
+    "by": "api-b.tajweedformer.com",
+    "at_s": 5.5
+   }
+  },
+  {
+   "name": "the first host refused at once, the second connects at 8 s: the third starts at 5.05 s and is closed",
+   "kind": "connect",
+   "role": "api",
+   "route": "config",
+   "p_before": "api.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "api.quranlab.ai": {
+     "fail_s": 0.05,
+     "why": "refused"
+    },
+    "api-b.tajweedformer.com": {
+     "connect_s": 8
+    },
+    "api-g.tajweedformer.com": {},
+    "api-a.tajweedformer.com": {}
+   },
+   "starts": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 0.05,
+     "as": "connect"
+    },
+    {
+     "host": "api-g.tajweedformer.com",
+     "at_s": 5.05,
+     "as": "connect"
+    }
+   ],
+   "sent": [
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 8.05
+    }
+   ],
+   "class": "taken",
+   "by": "api-b.tajweedformer.com",
+   "at_s": 8.25,
+   "fallback": true,
+   "failover": {
+    "from": "api.quranlab.ai",
+    "to": "api-b.tajweedformer.com",
+    "reason": "network"
+   },
+   "first_reason": "network",
+   "p_after": "api-b.tajweedformer.com",
+   "before": {
+    "class": "unreachable",
+    "by": null,
+    "at_s": 15.05
+   }
+  },
+  {
+   "name": "offline: every name fails at once, unreachable at 0.2 s as before",
+   "kind": "connect",
+   "role": "api",
+   "route": "config",
+   "p_before": "api.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "api.quranlab.ai": {
+     "fail_s": 0.05,
+     "why": "dns"
+    },
+    "api-b.tajweedformer.com": {
+     "fail_s": 0.05,
+     "why": "dns"
+    },
+    "api-g.tajweedformer.com": {
+     "fail_s": 0.05,
+     "why": "dns"
+    },
+    "api-a.tajweedformer.com": {
+     "fail_s": 0.05,
+     "why": "dns"
+    }
+   },
+   "starts": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 0.05,
+     "as": "connect"
+    },
+    {
+     "host": "api-g.tajweedformer.com",
+     "at_s": 0.1,
+     "as": "connect"
+    },
+    {
+     "host": "api-a.tajweedformer.com",
+     "at_s": 0.15,
+     "as": "connect"
+    }
+   ],
+   "sent": [],
+   "class": "unreachable",
+   "by": null,
+   "at_s": 0.2,
+   "fallback": true,
+   "failover": null,
+   "first_reason": "network",
+   "p_after": "api.quranlab.ai",
+   "before": {
+    "class": "unreachable",
+    "by": null,
+    "at_s": 0.2
+   }
+  },
+  {
+   "name": "every host silent: starts at 0, 5, 10 and 15 s, unreachable at the budget (30 s; 4.0.5: 20 s)",
+   "kind": "connect",
+   "role": "api",
+   "route": "attest",
+   "p_before": "api.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "api.quranlab.ai": {},
+    "api-b.tajweedformer.com": {},
+    "api-g.tajweedformer.com": {},
+    "api-a.tajweedformer.com": {}
+   },
+   "starts": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 5.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-g.tajweedformer.com",
+     "at_s": 10.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-a.tajweedformer.com",
+     "at_s": 15.0,
+     "as": "connect"
+    }
+   ],
+   "sent": [],
+   "class": "unreachable",
+   "by": null,
+   "at_s": 30.0,
+   "fallback": true,
+   "failover": null,
+   "first_reason": "connect_timeout",
+   "p_after": "api.quranlab.ai",
+   "before": {
+    "class": "unreachable",
+    "by": null,
+    "at_s": 20.0
+   }
+  },
+  {
+   "name": "the first host connects at 25 s, inside the budget",
+   "kind": "connect",
+   "role": "api",
+   "route": "register",
+   "p_before": "api.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "api.quranlab.ai": {
+     "connect_s": 25
+    },
+    "api-b.tajweedformer.com": {},
+    "api-g.tajweedformer.com": {},
+    "api-a.tajweedformer.com": {}
+   },
+   "starts": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 5.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-g.tajweedformer.com",
+     "at_s": 10.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-a.tajweedformer.com",
+     "at_s": 15.0,
+     "as": "connect"
+    }
+   ],
+   "sent": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 25.0
+    }
+   ],
+   "class": "taken",
+   "by": "api.quranlab.ai",
+   "at_s": 25.2,
+   "fallback": true,
+   "failover": null,
+   "first_reason": null,
+   "p_after": "api.quranlab.ai",
+   "before": {
+    "class": "unreachable",
+    "by": null,
+    "at_s": 20.0
+   }
+  },
+  {
+   "name": "the first host would connect at 35 s, past the budget: unreachable at 30 s",
+   "kind": "connect",
+   "role": "api",
+   "route": "register",
+   "p_before": "api.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "api.quranlab.ai": {
+     "connect_s": 35
+    },
+    "api-b.tajweedformer.com": {},
+    "api-g.tajweedformer.com": {},
+    "api-a.tajweedformer.com": {}
+   },
+   "starts": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 5.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-g.tajweedformer.com",
+     "at_s": 10.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-a.tajweedformer.com",
+     "at_s": 15.0,
+     "as": "connect"
+    }
+   ],
+   "sent": [],
+   "class": "unreachable",
+   "by": null,
+   "at_s": 30.0,
+   "fallback": true,
+   "failover": null,
+   "first_reason": "connect_timeout",
+   "p_after": "api.quranlab.ai",
+   "before": {
+    "class": "unreachable",
+    "by": null,
+    "at_s": 20.0
+   }
+  },
+  {
+   "name": "the host that connects first answers 503; the first host, still connecting, carries when it connects",
+   "kind": "connect",
+   "role": "api",
+   "route": "config",
+   "p_before": "api.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "api.quranlab.ai": {
+     "connect_s": 9
+    },
+    "api-b.tajweedformer.com": {
+     "connect_s": 1,
+     "answer": {
+      "status": 503,
+      "body": "json",
+      "error": "service_unavailable"
+     }
+    },
+    "api-g.tajweedformer.com": {},
+    "api-a.tajweedformer.com": {}
+   },
+   "starts": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 5.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-g.tajweedformer.com",
+     "at_s": 6.2,
+     "as": "connect"
+    }
+   ],
+   "sent": [
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 6.0
+    },
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 9.0
+    }
+   ],
+   "class": "taken",
+   "by": "api.quranlab.ai",
+   "at_s": 9.2,
+   "fallback": true,
+   "failover": null,
+   "first_reason": null,
+   "p_after": "api.quranlab.ai",
+   "before": {
+    "class": "unreachable",
+    "by": null,
+    "at_s": 16.2
+   }
+  },
+  {
+   "name": "the first host connects at 3 s and answers 503: the next starts at once, as before",
+   "kind": "connect",
+   "role": "api",
+   "route": "config",
+   "p_before": "api.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "api.quranlab.ai": {
+     "connect_s": 3,
+     "answer": {
+      "status": 503,
+      "body": "json",
+      "error": "service_unavailable"
+     }
+    },
+    "api-b.tajweedformer.com": {
+     "connect_s": 0.4
+    },
+    "api-g.tajweedformer.com": {},
+    "api-a.tajweedformer.com": {}
+   },
+   "starts": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 3.2,
+     "as": "connect"
+    }
+   ],
+   "sent": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 3.0
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 3.6
+    }
+   ],
+   "class": "taken",
+   "by": "api-b.tajweedformer.com",
+   "at_s": 3.8,
+   "fallback": true,
+   "failover": {
+    "from": "api.quranlab.ai",
+    "to": "api-b.tajweedformer.com",
+    "reason": "http"
+   },
+   "first_reason": "http",
+   "p_after": "api-b.tajweedformer.com",
+   "before": {
+    "class": "taken",
+    "by": "api-b.tajweedformer.com",
+    "at_s": 3.8
+   }
+  },
+  {
+   "name": "a refusal from the carrier ends the request; the first host, still connecting, is closed",
+   "kind": "connect",
+   "role": "api",
+   "route": "model-key",
+   "p_before": "api.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "api.quranlab.ai": {
+     "connect_s": 20
+    },
+    "api-b.tajweedformer.com": {
+     "connect_s": 2,
+     "answer": {
+      "status": 403,
+      "body": "json",
+      "error": "app_blocked",
+      "reason": "app_blocked"
+     }
+    },
+    "api-g.tajweedformer.com": {},
+    "api-a.tajweedformer.com": {}
+   },
+   "starts": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 5.0,
+     "as": "connect"
+    }
+   ],
+   "sent": [
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 7.0
+    }
+   ],
+   "class": "refused",
+   "by": "api-b.tajweedformer.com",
+   "at_s": 7.2,
+   "fallback": true,
+   "failover": {
+    "from": "api.quranlab.ai",
+    "to": "api-b.tajweedformer.com",
+    "reason": "connect_timeout"
+   },
+   "first_reason": "connect_timeout",
+   "p_after": "api-b.tajweedformer.com",
+   "before": {
+    "class": "refused",
+    "by": "api-b.tajweedformer.com",
+    "at_s": 7.2
+   }
+  },
+  {
+   "name": "a 429 from the carrier ends the request: no other host is asked for it",
+   "kind": "connect",
+   "role": "api",
+   "route": "config",
+   "p_before": "api.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "api.quranlab.ai": {},
+    "api-b.tajweedformer.com": {
+     "connect_s": 1,
+     "answer": {
+      "status": 429,
+      "body": "json",
+      "error": "rate_limited",
+      "retry_after": 90
+     }
+    },
+    "api-g.tajweedformer.com": {},
+    "api-a.tajweedformer.com": {}
+   },
+   "starts": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0,
+     "as": "connect"
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 5.0,
+     "as": "connect"
+    }
+   ],
+   "sent": [
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 6.0
+    }
+   ],
+   "class": "slow_down",
+   "by": "api-b.tajweedformer.com",
+   "at_s": 6.2,
+   "fallback": true,
+   "failover": {
+    "from": "api.quranlab.ai",
+    "to": "api-b.tajweedformer.com",
+    "reason": "connect_timeout"
+   },
+   "first_reason": "connect_timeout",
+   "p_after": "api-b.tajweedformer.com",
+   "before": {
+    "class": "slow_down",
+    "by": "api-b.tajweedformer.com",
+    "at_s": 6.2
+   }
+  },
+  {
+   "name": "P on a standby: it starts first; the first host starts 5 s later and connects first",
+   "kind": "connect",
+   "role": "api",
+   "route": "config",
+   "p_before": "api-b.tajweedformer.com",
+   "t": 60,
+   "hosts": {
+    "api-b.tajweedformer.com": {},
+    "api.quranlab.ai": {
+     "connect_s": 1
+    },
+    "api-g.tajweedformer.com": {},
+    "api-a.tajweedformer.com": {}
+   },
+   "starts": [
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 0.0,
+     "as": "connect"
+    },
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 5.0,
+     "as": "connect"
+    }
+   ],
+   "sent": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 6.0
+    }
+   ],
+   "class": "taken",
+   "by": "api.quranlab.ai",
+   "at_s": 6.2,
+   "fallback": true,
+   "failover": {
+    "from": "api-b.tajweedformer.com",
+    "to": "api.quranlab.ai",
+    "reason": "connect_timeout"
+   },
+   "first_reason": "connect_timeout",
+   "p_after": "api.quranlab.ai",
+   "before": {
+    "class": "taken",
+    "by": "api.quranlab.ai",
+    "at_s": 6.2
+   }
+  },
+  {
+   "name": "models: a file whose first host connects at 11 s and whose second would at 14 s",
+   "kind": "connect",
+   "role": "models",
+   "route": "file",
+   "p_before": "cdn.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "cdn.quranlab.ai": {
+     "connect_s": 11
+    },
+    "cdn-b.tajweedformer.com": {
+     "connect_s": 9
+    },
+    "cdn-g.tajweedformer.com": {},
+    "cdn-a.tajweedformer.com": {}
+   },
+   "starts": [
+    {
+     "host": "cdn.quranlab.ai",
+     "at_s": 0.0,
+     "as": "connect"
+    },
+    {
+     "host": "cdn-b.tajweedformer.com",
+     "at_s": 5.0,
+     "as": "connect"
+    },
+    {
+     "host": "cdn-g.tajweedformer.com",
+     "at_s": 10.0,
+     "as": "connect"
+    }
+   ],
+   "sent": [
+    {
+     "host": "cdn.quranlab.ai",
+     "at_s": 11.0
+    }
+   ],
+   "class": "taken",
+   "by": "cdn.quranlab.ai",
+   "at_s": 11.2,
+   "fallback": true,
+   "failover": null,
+   "first_reason": null,
+   "p_after": "cdn.quranlab.ai",
+   "before": {
+    "class": "unreachable",
+    "by": null,
+    "at_s": 20.0
+   }
+  },
+  {
+   "name": "status: a POST whose first host has no status; the second host's probe is ready at 10.4 s and the request moves",
+   "kind": "status",
+   "role": "api",
+   "route": "attest",
+   "p_before": "api.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "api.quranlab.ai": {},
+    "api-b.tajweedformer.com": {
+     "connect_s": 0.3
+    },
+    "api-g.tajweedformer.com": {},
+    "api-a.tajweedformer.com": {}
+   },
+   "starts": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0,
+     "as": "request"
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 10.0,
+     "as": "probe"
+    }
+   ],
+   "sent": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 10.4
+    }
+   ],
+   "class": "taken",
+   "by": "api-b.tajweedformer.com",
+   "at_s": 10.6,
+   "fallback": true,
+   "failover": {
+    "from": "api.quranlab.ai",
+    "to": "api-b.tajweedformer.com",
+    "reason": "connect_timeout"
+   },
+   "first_reason": "connect_timeout",
+   "p_after": "api-b.tajweedformer.com",
+   "before": {
+    "class": "taken",
+    "by": "api-b.tajweedformer.com",
+    "at_s": 10.5
+   }
+  },
+  {
+   "name": "status: a POST whose first host answers at 14 s, before the second host's probe is ready",
+   "kind": "status",
+   "role": "api",
+   "route": "model-key",
+   "p_before": "api.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "api.quranlab.ai": {
+     "connect_s": 13.8
+    },
+    "api-b.tajweedformer.com": {
+     "connect_s": 12
+    },
+    "api-g.tajweedformer.com": {},
+    "api-a.tajweedformer.com": {}
+   },
+   "starts": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0,
+     "as": "request"
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 10.0,
+     "as": "probe"
+    }
+   ],
+   "sent": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0
+    }
+   ],
+   "class": "taken",
+   "by": "api.quranlab.ai",
+   "at_s": 14.0,
+   "fallback": false,
+   "failover": null,
+   "first_reason": null,
+   "p_after": "api.quranlab.ai",
+   "before": {
+    "class": "unreachable",
+    "by": null,
+    "at_s": 40.0
+   }
+  },
+  {
+   "name": "status: a GET is sent at once to the second host at 10 s; the first status decides",
+   "kind": "status",
+   "role": "api",
+   "route": "config",
+   "p_before": "api.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "api.quranlab.ai": {
+     "connect_s": 18
+    },
+    "api-b.tajweedformer.com": {
+     "connect_s": 2
+    },
+    "api-g.tajweedformer.com": {},
+    "api-a.tajweedformer.com": {}
+   },
+   "starts": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0,
+     "as": "request"
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 10.0,
+     "as": "request"
+    }
+   ],
+   "sent": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 10.0
+    }
+   ],
+   "class": "taken",
+   "by": "api-b.tajweedformer.com",
+   "at_s": 12.2,
+   "fallback": true,
+   "failover": {
+    "from": "api.quranlab.ai",
+    "to": "api-b.tajweedformer.com",
+    "reason": "connect_timeout"
+   },
+   "first_reason": "connect_timeout",
+   "p_after": "api-b.tajweedformer.com",
+   "before": {
+    "class": "taken",
+    "by": "api-b.tajweedformer.com",
+    "at_s": 12.2
+   }
+  },
+  {
+   "name": "status: every host silent, unreachable at 40 s (4.0.5: 40 s too)",
+   "kind": "status",
+   "role": "api",
+   "route": "register",
+   "p_before": "api.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "api.quranlab.ai": {},
+    "api-b.tajweedformer.com": {},
+    "api-g.tajweedformer.com": {},
+    "api-a.tajweedformer.com": {}
+   },
+   "starts": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0,
+     "as": "request"
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 10.0,
+     "as": "probe"
+    },
+    {
+     "host": "api-g.tajweedformer.com",
+     "at_s": 20.0,
+     "as": "probe"
+    },
+    {
+     "host": "api-a.tajweedformer.com",
+     "at_s": 30.0,
+     "as": "probe"
+    }
+   ],
+   "sent": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0
+    }
+   ],
+   "class": "unreachable",
+   "by": null,
+   "at_s": 40.0,
+   "fallback": false,
+   "failover": null,
+   "first_reason": "connect_timeout",
+   "p_after": "api.quranlab.ai",
+   "before": {
+    "class": "unreachable",
+    "by": null,
+    "at_s": 40.0
+   }
+  },
+  {
+   "name": "status: a probe answered 503 (a paused standby): no request goes there, and the next host starts at once",
+   "kind": "status",
+   "role": "api",
+   "route": "attest",
+   "p_before": "api.quranlab.ai",
+   "t": 0,
+   "hosts": {
+    "api.quranlab.ai": {},
+    "api-b.tajweedformer.com": {
+     "connect_s": 0.2,
+     "probe": {
+      "status": 503,
+      "body": "json",
+      "error": "service_unavailable"
+     }
+    },
+    "api-g.tajweedformer.com": {
+     "connect_s": 0.2
+    },
+    "api-a.tajweedformer.com": {}
+   },
+   "starts": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0,
+     "as": "request"
+    },
+    {
+     "host": "api-b.tajweedformer.com",
+     "at_s": 10.0,
+     "as": "probe"
+    },
+    {
+     "host": "api-g.tajweedformer.com",
+     "at_s": 10.3,
+     "as": "probe"
+    }
+   ],
+   "sent": [
+    {
+     "host": "api.quranlab.ai",
+     "at_s": 0.0
+    },
+    {
+     "host": "api-g.tajweedformer.com",
+     "at_s": 10.6
+    }
+   ],
+   "class": "taken",
+   "by": "api-g.tajweedformer.com",
+   "at_s": 10.8,
+   "fallback": true,
+   "failover": {
+    "from": "api.quranlab.ai",
+    "to": "api-g.tajweedformer.com",
+    "reason": "connect_timeout"
+   },
+   "first_reason": "connect_timeout",
+   "p_after": "api-g.tajweedformer.com",
+   "before": {
+    "class": "taken",
+    "by": "api-b.tajweedformer.com",
+    "at_s": 10.4
+   }
+  }
+ ],
+ "model_stagger_are": "28.12 item 4 on a model file with 34.4, on a clock of seconds: kind connect (HEDGE_S 5) or status (10); hosts: the order, each {status_s: its status this long after its own start, answer: taken, refused, slow_down or unreachable (absent: taken), fail_s: it ends unreachable with no status then} or {} (no status ever; on a platform that sees the connect, no connection). The first request at 0, the second at 1.5 s without a status (34.4), then the next host each HEDGE_S since the last start and at once after an unreachable end, one request per host, all sharing the budget (30 s, or HEDGE_S after the last host's start when later). No case has its first request end before 1.5 s (that is 34.4's own failure, then 16.2). starts: host index and time; class, by, at_s: how it ended",
+ "model_stagger": [
+  {
+   "name": "connect: every host silent: starts at 0, 1.5, then each HEDGE_S; unreachable at the budget",
+   "kind": "connect",
+   "hosts": [
+    {},
+    {},
+    {},
+    {}
+   ],
+   "starts": [
+    {
+     "host": 0,
+     "at_s": 0.0
+    },
+    {
+     "host": 1,
+     "at_s": 1.5
+    },
+    {
+     "host": 2,
+     "at_s": 6.5
+    },
+    {
+     "host": 3,
+     "at_s": 11.5
+    }
+   ],
+   "class": "unreachable",
+   "by": null,
+   "at_s": 30.0
+  },
+  {
+   "name": "connect: two silent hosts ahead of a good one",
+   "kind": "connect",
+   "hosts": [
+    {},
+    {},
+    {
+     "status_s": 0.5
+    },
+    {}
+   ],
+   "starts": [
+    {
+     "host": 0,
+     "at_s": 0.0
+    },
+    {
+     "host": 1,
+     "at_s": 1.5
+    },
+    {
+     "host": 2,
+     "at_s": 6.5
+    }
+   ],
+   "class": "taken",
+   "by": 2,
+   "at_s": 7.0
+  },
+  {
+   "name": "connect: the first host answers at 12 s, the others never",
+   "kind": "connect",
+   "hosts": [
+    {
+     "status_s": 12
+    },
+    {},
+    {},
+    {}
+   ],
+   "starts": [
+    {
+     "host": 0,
+     "at_s": 0.0
+    },
+    {
+     "host": 1,
+     "at_s": 1.5
+    },
+    {
+     "host": 2,
+     "at_s": 6.5
+    },
+    {
+     "host": 3,
+     "at_s": 11.5
+    }
+   ],
+   "class": "taken",
+   "by": 0,
+   "at_s": 12.0
+  },
+  {
+   "name": "connect: the second answers 503 at 2 s: the next host at once",
+   "kind": "connect",
+   "hosts": [
+    {},
+    {
+     "status_s": 0.5,
+     "answer": "unreachable"
+    },
+    {
+     "status_s": 0.3
+    },
+    {}
+   ],
+   "starts": [
+    {
+     "host": 0,
+     "at_s": 0.0
+    },
+    {
+     "host": 1,
+     "at_s": 1.5
+    },
+    {
+     "host": 2,
+     "at_s": 2.0
+    }
+   ],
+   "class": "taken",
+   "by": 2,
+   "at_s": 2.3
+  },
+  {
+   "name": "connect: a refusal from the second host ends it",
+   "kind": "connect",
+   "hosts": [
+    {},
+    {
+     "status_s": 0.5,
+     "answer": "refused"
+    },
+    {}
+   ],
+   "starts": [
+    {
+     "host": 0,
+     "at_s": 0.0
+    },
+    {
+     "host": 1,
+     "at_s": 1.5
+    }
+   ],
+   "class": "refused",
+   "by": 1,
+   "at_s": 2.0
+  },
+  {
+   "name": "connect: one host only, silent: unreachable at the budget",
+   "kind": "connect",
+   "hosts": [
+    {}
+   ],
+   "starts": [
+    {
+     "host": 0,
+     "at_s": 0.0
+    }
+   ],
+   "class": "unreachable",
+   "by": null,
+   "at_s": 30.0
+  },
+  {
+   "name": "status: every host silent: starts at 0, 1.5, then each HEDGE_S; unreachable at the budget",
+   "kind": "status",
+   "hosts": [
+    {},
+    {},
+    {},
+    {}
+   ],
+   "starts": [
+    {
+     "host": 0,
+     "at_s": 0.0
+    },
+    {
+     "host": 1,
+     "at_s": 1.5
+    },
+    {
+     "host": 2,
+     "at_s": 11.5
+    },
+    {
+     "host": 3,
+     "at_s": 21.5
+    }
+   ],
+   "class": "unreachable",
+   "by": null,
+   "at_s": 31.5
+  },
+  {
+   "name": "status: two silent hosts ahead of a good one",
+   "kind": "status",
+   "hosts": [
+    {},
+    {},
+    {
+     "status_s": 0.5
+    },
+    {}
+   ],
+   "starts": [
+    {
+     "host": 0,
+     "at_s": 0.0
+    },
+    {
+     "host": 1,
+     "at_s": 1.5
+    },
+    {
+     "host": 2,
+     "at_s": 11.5
+    }
+   ],
+   "class": "taken",
+   "by": 2,
+   "at_s": 12.0
+  },
+  {
+   "name": "status: the first host answers at 12 s, the others never",
+   "kind": "status",
+   "hosts": [
+    {
+     "status_s": 12
+    },
+    {},
+    {},
+    {}
+   ],
+   "starts": [
+    {
+     "host": 0,
+     "at_s": 0.0
+    },
+    {
+     "host": 1,
+     "at_s": 1.5
+    },
+    {
+     "host": 2,
+     "at_s": 11.5
+    }
+   ],
+   "class": "taken",
+   "by": 0,
+   "at_s": 12.0
+  },
+  {
+   "name": "status: the second answers 503 at 2 s: the next host at once",
+   "kind": "status",
+   "hosts": [
+    {},
+    {
+     "status_s": 0.5,
+     "answer": "unreachable"
+    },
+    {
+     "status_s": 0.3
+    },
+    {}
+   ],
+   "starts": [
+    {
+     "host": 0,
+     "at_s": 0.0
+    },
+    {
+     "host": 1,
+     "at_s": 1.5
+    },
+    {
+     "host": 2,
+     "at_s": 2.0
+    }
+   ],
+   "class": "taken",
+   "by": 2,
+   "at_s": 2.3
+  },
+  {
+   "name": "status: a refusal from the second host ends it",
+   "kind": "status",
+   "hosts": [
+    {},
+    {
+     "status_s": 0.5,
+     "answer": "refused"
+    },
+    {}
+   ],
+   "starts": [
+    {
+     "host": 0,
+     "at_s": 0.0
+    },
+    {
+     "host": 1,
+     "at_s": 1.5
+    }
+   ],
+   "class": "refused",
+   "by": 1,
+   "at_s": 2.0
+  },
+  {
+   "name": "status: one host only, silent: unreachable at the budget",
+   "kind": "status",
+   "hosts": [
+    {}
+   ],
+   "starts": [
+    {
+     "host": 0,
+     "at_s": 0.0
+    }
+   ],
+   "class": "unreachable",
+   "by": null,
+   "at_s": 30.0
+  },
+  {
+   "name": "status: the first host answers at 30.8 s, inside the budget its last start moved to 31.5 s",
+   "kind": "status",
+   "hosts": [
+    {
+     "status_s": 30.8
+    },
+    {},
+    {},
+    {}
+   ],
+   "starts": [
+    {
+     "host": 0,
+     "at_s": 0.0
+    },
+    {
+     "host": 1,
+     "at_s": 1.5
+    },
+    {
+     "host": 2,
+     "at_s": 11.5
+    },
+    {
+     "host": 3,
+     "at_s": 21.5
+    }
+   ],
+   "class": "taken",
+   "by": 0,
+   "at_s": 30.8
+  },
+  {
+   "name": "connect: a first host that would connect at 30.8 s is past the budget",
+   "kind": "connect",
+   "hosts": [
+    {
+     "status_s": 30.8
+    },
+    {},
+    {},
+    {}
+   ],
+   "starts": [
+    {
+     "host": 0,
+     "at_s": 0.0
+    },
+    {
+     "host": 1,
+     "at_s": 1.5
+    },
+    {
+     "host": 2,
+     "at_s": 6.5
+    },
+    {
+     "host": 3,
+     "at_s": 11.5
+    }
+   ],
+   "class": "unreachable",
+   "by": null,
+   "at_s": 30.0
+  }
+ ],
+ "no_progress_are": "28.12 item 13 with 16.2: a file's requests one after another, each a whole request of 28.12; attempts_are: what each brings ({dead}: no byte, it ends at its connect bound; {offline}: it fails at 0.05 s; {bytes: d}: connected at 0.5 s, bytes for d s, then 16.2's 30 s of silence; {complete: d}: connected at 0.5 s, the file's last byte d s later); attempts: each request's start, its connect bound (28.12's budget or what is left of no_progress_s since the last byte, the smaller) and its end; end and at_s: installed, or download_failed when the five resumes are spent or a pause would end at or past no_progress_s since the last byte",
+ "no_progress": [
+  {
+   "name": "a dead network that takes the connection: download_failed at 60 s (two requests; before, 30 s each and five resumes made about 3.5 minutes)",
+   "attempts_are": [
+    {
+     "dead": true
+    },
+    {
+     "dead": true
+    },
+    {
+     "dead": true
+    }
+   ],
+   "attempts": [
+    {
+     "start_s": 0.0,
+     "bound_s": 30.0,
+     "end_s": 30.0
+    },
+    {
+     "start_s": 31.0,
+     "bound_s": 29.0,
+     "end_s": 60.0
+    }
+   ],
+   "end": "download_failed",
+   "at_s": 60.0
+  },
+  {
+   "name": "offline: every request fails at once; the five resumes and their pauses, as before",
+   "attempts_are": [
+    {
+     "offline": true
+    },
+    {
+     "offline": true
+    },
+    {
+     "offline": true
+    },
+    {
+     "offline": true
+    },
+    {
+     "offline": true
+    },
+    {
+     "offline": true
+    }
+   ],
+   "attempts": [
+    {
+     "start_s": 0.0,
+     "bound_s": 30.0,
+     "end_s": 0.05
+    },
+    {
+     "start_s": 1.05,
+     "bound_s": 30.0,
+     "end_s": 1.1
+    },
+    {
+     "start_s": 3.1,
+     "bound_s": 30.0,
+     "end_s": 3.15
+    },
+    {
+     "start_s": 7.15,
+     "bound_s": 30.0,
+     "end_s": 7.2
+    },
+    {
+     "start_s": 15.2,
+     "bound_s": 30.0,
+     "end_s": 15.25
+    },
+    {
+     "start_s": 31.25,
+     "bound_s": 28.75,
+     "end_s": 31.3
+    }
+   ],
+   "end": "download_failed",
+   "at_s": 31.3
+  },
+  {
+   "name": "slow but moving: each request brings bytes, so the clock starts again and the file finishes",
+   "attempts_are": [
+    {
+     "bytes": 25
+    },
+    {
+     "bytes": 25
+    },
+    {
+     "complete": 10
+    }
+   ],
+   "attempts": [
+    {
+     "start_s": 0.0,
+     "bound_s": 30.0,
+     "end_s": 55.5
+    },
+    {
+     "start_s": 56.5,
+     "bound_s": 29.0,
+     "end_s": 112.0
+    },
+    {
+     "start_s": 114.0,
+     "bound_s": 28.0,
+     "end_s": 124.5
+    }
+   ],
+   "end": "installed",
+   "at_s": 124.5
+  },
+  {
+   "name": "dead, then a request that finishes the file",
+   "attempts_are": [
+    {
+     "dead": true
+    },
+    {
+     "complete": 5
+    }
+   ],
+   "attempts": [
+    {
+     "start_s": 0.0,
+     "bound_s": 30.0,
+     "end_s": 30.0
+    },
+    {
+     "start_s": 31.0,
+     "bound_s": 29.0,
+     "end_s": 36.5
+    }
+   ],
+   "end": "installed",
+   "at_s": 36.5
+  },
+  {
+   "name": "bytes, then a dead network: 60 s after the last byte",
+   "attempts_are": [
+    {
+     "bytes": 10
+    },
+    {
+     "dead": true
+    },
+    {
+     "dead": true
+    }
+   ],
+   "attempts": [
+    {
+     "start_s": 0.0,
+     "bound_s": 30.0,
+     "end_s": 40.5
+    },
+    {
+     "start_s": 41.5,
+     "bound_s": 29.0,
+     "end_s": 70.5
+    }
+   ],
+   "end": "download_failed",
+   "at_s": 70.5
   }
  ]
 }

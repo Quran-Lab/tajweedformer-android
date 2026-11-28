@@ -193,17 +193,27 @@ class EndpointsHttpTest : ai.quranlab.tajweedformer.OpenChecked() {
         var now = System.currentTimeMillis()
         val file = File(temp(), "holds.json")
         assertTrue(downloader(a, twoHosts(a, b, RouteHolds(file) { now }), RetryPlan(longArrayOf(10, 10))).fetch(e).ok)
+        // the stand-in records a file's answer when its exchange ends, which can be just after the client has the file
+        recorded(b, e.path, 1)
         assertEquals(listOf(503), a.requests.filter { it.path == e.path }.map { it.status })
         assertEquals(listOf(200), b.requests.filter { it.path == e.path }.map { it.status })
         // a restart 40 s later: straight to the next host
         now += 40_000
         assertTrue(downloader(a, twoHosts(a, b, RouteHolds(file) { now }), RetryPlan(longArrayOf(10, 10))).fetch(e).ok)
+        recorded(b, e.path, 2)
         assertEquals("the first host asked inside the 90 s", 1, a.requests.count { it.path == e.path })
         assertEquals(2, b.requests.count { it.path == e.path })
         // after the 90 s: the first host again
         now += 51_000
         assertTrue(downloader(a, twoHosts(a, b, RouteHolds(file) { now }), RetryPlan(longArrayOf(10, 10))).fetch(e).ok)
+        recorded(a, e.path, 2)
         assertEquals(listOf(503, 200), a.requests.filter { it.path == e.path }.map { it.status })
+    }
+
+    /** Waits (at most 5 s) until [s] recorded [n] requests for [path]. */
+    private fun recorded(s: ServedModel, path: String, n: Int) {
+        val until = System.currentTimeMillis() + 5_000
+        while (s.requests.count { it.path == path } < n && System.currentTimeMillis() < until) Thread.sleep(5)
     }
 
     /** The two models hosts of [twoHosts], with the failover reports their requests send (28.7) kept in [reports]. */
@@ -529,9 +539,10 @@ class EndpointsHttpTest : ai.quranlab.tajweedformer.OpenChecked() {
         assertEquals(listOf("models", hosts[0], hosts[1]), ep.lastFailover!!.let { listOf(it.role, it.from, it.to) })
     }
     /**
-     * Contract 28.3 item 6: a host has 5 s to connect, TCP and TLS. The first host takes the TCP connection and never
-     * answers the TLS handshake (a host that accepts, then stalls); the next host is asked at 5 s, not at the read
-     * timeout (60 s on the API, 30 s on a model file). Both transports as shipped.
+     * Contract 28.3 item 6, then 28.12 (SDK 4.0.5): the first host takes the TCP connection and never answers the TLS
+     * handshake (a host that accepts, then stalls). On the `api` role the next host starts beside it at 5 s (28.12: the
+     * stalled host is not cut, only passed) and answers, not at the read timeout (60 s); on a model file 34.4's second
+     * request at 1.5 s is the other attempt. Both transports as shipped.
      */
     private fun stallingTls(): Pair<java.net.ServerSocket, MutableList<java.net.Socket>> {
         val held = java.util.Collections.synchronizedList(ArrayList<java.net.Socket>())
@@ -552,7 +563,8 @@ class EndpointsHttpTest : ai.quranlab.tajweedformer.OpenChecked() {
             assertTrue(challenge.isNotEmpty())
             assertTrue("the stalling host took the connection", held.isNotEmpty())
             assertTrue("the standby was asked after ${"%.1f".format(s)} s", s in 4.5..8.0)
-            assertEquals(listOf("api", apiHosts[0], apiHosts[1], "network"), ep.lastFailover!!.let { listOf(it.role, it.from, it.to, it.reason) })
+            // 28.12: a host that had not connected when another's answer ended the request is connect_timeout
+            assertEquals(listOf("api", apiHosts[0], apiHosts[1], "connect_timeout"), ep.lastFailover!!.let { listOf(it.role, it.from, it.to, it.reason) })
         } finally {
             held.forEach { try { it.close() } catch (_: Exception) {} }
             ss.close()
@@ -560,7 +572,9 @@ class EndpointsHttpTest : ai.quranlab.tajweedformer.OpenChecked() {
     }
 
     @Test
-    fun aModelHostThatStallsTheTlsHandshakeLosesItsTurnAt5Seconds() {
+    fun aModelHostThatStallsTheTlsHandshakeIsPassedBy34_4sSecondRequest() {
+        // 28.12 (SDK 4.0.5): a model file's stalled host is never cut for its connect; 34.4's second request (1.5 s) is
+        // the other attempt, and the file comes from the next host. Before 28.12 the stalled host was cut at 5 s
         val (ss, held) = stallingTls()
         val b = ServedModel.of().also { served += it }
         try {
@@ -575,7 +589,7 @@ class EndpointsHttpTest : ai.quranlab.tajweedformer.OpenChecked() {
             assertTrue(d.fetch(e).ok)
             val s = (System.nanoTime() - t0) / 1e9
             assertTrue("the stalling host took the connection", held.isNotEmpty())
-            assertTrue("the standby gave the file after ${"%.1f".format(s)} s", s in 4.5..8.0)
+            assertTrue("the standby gave the file after ${"%.1f".format(s)} s", s in 1.3..5.0)
             assertEquals(hosts[1], ep.models.preferred().first)
         } finally {
             held.forEach { try { it.close() } catch (_: Exception) {} }

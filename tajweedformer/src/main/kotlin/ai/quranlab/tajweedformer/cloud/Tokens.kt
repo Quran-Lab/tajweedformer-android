@@ -14,6 +14,14 @@ internal fun interface IntegrityProvider {
 }
 
 /**
+ * SDK 4.0.5: Play Integrity could not answer. [code] is Play's error by its name in
+ * `StandardIntegrityErrorCode` (`NETWORK_ERROR`, `API_NOT_AVAILABLE`, ...), null when Play gave none; [timedOut]: Play gave
+ * no answer within its wait. The attestation's class comes from it ([ai.quranlab.tajweedformer.core.Attest40.classify]).
+ */
+internal class IntegrityFailure(val code: String?, val timedOut: Boolean = false, cause: Throwable? = null) :
+    Exception("Play Integrity: ${code ?: if (timedOut) "no answer in time" else "failed"}", cause)
+
+/**
  * The app token: cached on disk (`<storage>/cloud/token.json`), renewed when under an hour is left
  * or on 401 `invalid_token`. An attested token (Play Integrity, `via: pi`) is asked for only when
  * [token] is called with `attested = true` (recitation sharing, model requests) and the signed config gives the

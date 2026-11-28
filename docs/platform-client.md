@@ -153,23 +153,39 @@ Each `promotions` entry (at most 8; zero counts left out):
  "failed_at": {"download": 0, "compile": 0, "warmup": 0, "golden": 0},
  "reasons": {"network": 0, "storage": 0, "verify": 0, "compile_error": 0, "compile_timeout": 0, "load_error": 0,
              "crash": 0, "hang": 0, "non_finite": 0, "golden_mismatch": 0, "cpu_mismatch": 0, "failover": 0,
-             "denylist": 0, "other": 0, "slower_than_cpu": 0, "firmware": 0, "dispatch": 0},
+             "denylist": 0, "other": 0, "slower_than_cpu": 0, "firmware": 0, "dispatch": 0, "not_attested": 0},
  "compile_ms": {"le_1000": 0, "le_5000": 0, "le_15000": 0, "le_30000": 0, "le_60000": 0, "le_120000": 0, "gt_120000": 0},
  "speedup": {"lt_0_5": 0, "lt_1": 0, "le_1_5": 0, "le_2": 0, "le_3": 0, "le_5": 0, "gt_5": 0},
  "failovers": 0,
  "failover_causes": {"exception": 0, "non_finite": 0, "out_of_range": 0, "blank": 0, "deadline": 0},
  "failover_stall_ms": {"le_50": 0, "le_100": 0, "le_200": 0, "le_300": 0, "le_500": 0, "le_1000": 0, "gt_1000": 0},
  "demoted": 0, "blank_confirmed_ok": 0,
- "slower_than_cpu": [{"accelerator_ms": 61.0, "cpu_ms": 6.1}]}
+ "slower_than_cpu": [{"accelerator_ms": 61.0, "cpu_ms": 6.1}],
+ "live": {"attempts": 3, "swapped": 2, "mismatch": 1, "held": {"thermal": 2, "stall": 1},
+          "latency_ms": {"le_1000": 1, "le_2000": 1}, "seconds_after_swap": 412.5},
+ "not_now": {"locked": 2, "background": 1}}
 ```
 
 `backend` is `ane`, `gpu` or `npu:<soc>`. An attempt is counted once, when it ends. `speedup` is the CPU's
 median chunk time over the accelerator's on the self-test clips (`lt_0_5` and `lt_1`: the accelerator was
 slower). SDK 4.0: a build that passed the golden test but is slower than the CPU engine on the device is not
 promoted; the attempt counts under `reasons.slower_than_cpu`, and `slower_than_cpu` lists each such attempt's two
-medians in milliseconds (at most 8 a day), as the Apple SDK sends them. `failover_stall_ms` runs from the failed chunk being detected to its CPU
+medians in milliseconds (at most 8 a day), as the Apple SDK sends them. SDK 4.0.5: a lease that allows no
+accelerator programs (an install that is not attested) counts once under `reasons.not_attested` while it holds
+(4.0.2 to 4.0.4 counted it under `denylist`). `failover_stall_ms` runs from the failed chunk being detected to its CPU
 result. `demoted` counts promoted builds taken back to the CPU after a failure in a session.
 `blank_confirmed_ok` counts silent stretches the CPU confirmed (no switch).
+SDK 4.0.5, `live` (left out when nothing of it happened on that key that day): takes that started on the CPU engine and
+moved to the accelerator mid-take once its build was ready (live promotion). `attempts` counts the attempts; `swapped`,
+`mismatch`, `mismatch_inexact`, `accel_failed`, `stalled` and `aborted` their outcomes; `held` the takes during which the
+build was ready and no attempt started, by the reason (`config_off`, `failed_over`, `low_power`, `battery`, `thermal`,
+`stall`, `near_limit`, `near_source_end`, `finishing`); `latency_ms` each swap's time from the attempt's start;
+`seconds_after_swap` the take audio the accelerator served after its swaps. An SDK before 4.0.5 never sends it.
+SDK 4.0.5, `not_now` (left out when 0, each key too): the preparations of the accelerator's program (a compile, or the
+load of a promoted build) that the device's lock (`locked`) or the app's leaving the foreground (`background`) cut,
+each counted once. They are never attempts, failures or reasons: `attempts`, `failed_at` and `reasons` are what they
+would be without them, and the preparation runs again once the device is unlocked and the app in front (at most 3 times
+in a run, so a run adds at most 4). An entry may carry `not_now` alone. An SDK before 4.0.5 never sends it.
 
 Each `hosts` entry (at most 8 a day, each host once; every field always sent):
 
@@ -197,6 +213,37 @@ location, app user data.
 the day; a day stamp on the device), not at every launch, so the server counts daily active installs. It names the
 model the install has (`model_revision`: the version of the Model that is open, else of the build on the device,
 whatever the model's id; none when the device holds no model).
+
+### Strict apps: attested installs only (SDK 4.0.5)
+
+A strict app (every app registered from 2026-11-23 on) refuses unattested leases. Its signed config says
+`attest: "required"`, and there an SDK of 4.0.5 attests before it
+leases and never lets a moment without network turn into an unattested certificate: the attestation is tried up to 3
+times within the call, then by a background schedule kept across restarts (`core/attest.json`), at app starts and
+model opens, and when the platform's network callback says the network is back; the same key and chain are sent
+again while their challenge is fresh. Without `attest` nothing waits: the lease is asked at once, the attestation is
+tried once in the call (a certificate without attestation stands in when the platform's attestation fails for the
+moment), and the background goes on with it; once attested, the install asks the full lease with the attested
+certificate and its next install key, and switches key, certificate and Core only once the Core has accepted that
+lease (40.2 item 10): until then, and after any try that does not end so, the capped lease keeps opening the model. The lease request carries the
+SDK's version (`POST /v1/model-key?sdk=4.0.5`). Only a phone that cannot attest (40.3:
+`unsupported`, no usable hardware chain and no Play Integrity; `play_unavailable`, Play not on the phone, over its
+quota, or failing for a day while Quran Lab answers) or an attestation the server or Play refused goes on unattested; the first two say
+so in the lease request's `unattested`. A strict app's production installs lease only when attested: hardware key attestation that names an app signing
+certificate registered on the production key, or Play. Any other install gets `server_rejected` with the reason
+`lease_attestation_required` (cause `lease`, `refused`, HTTP 403) and the catalogue's Android fix: register the SHA-256
+fingerprints of the app signing key and upload key (Play Console, App integrity) on the production key at
+https://sdk.quranlab.ai/keys; an emulator uses the development key. It is not a stop: nothing is removed and a lease
+the install holds still opens the model until it ends. For 10 minutes after the answer an app's call gets the same
+error without a request (kept across restarts, in `core/lease_refused.json`); background refreshes keep their usual
+backoff, and a new version or build of the app asks at once. An install whose certificate says `att none` (with no
+Play re-check owed) attests again before its next lease ask when the app's version or build changed, unless it holds
+a lease that can still open the model. From 4.0.5 such an install, refused on a phone that can attest, attests at
+once and asks again (40.2 item 8); an attested certificate refused, or a phone on a named path, attests nothing more
+for it. An answer the SDK does not take names its check (40.5: reason `invalid_answer`, `error_code` the check, also
+for the token's routes, which now go to the next host on such an answer), every error report carries the chain of
+the operation's earlier failures (40.6: `error.chain`, hosts as `first` or `standby`), and `diagnose()` gains
+`protected.attestation`, `protected.lastFailure` and `endpoints.lastFailover.check`.
 
 ## CPU first, then the accelerator (iOS, macOS, Android)
 

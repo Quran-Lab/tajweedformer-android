@@ -179,6 +179,10 @@ internal class EngineChunk(
     val full: HeadValues = heads,
     /** The last chunk of a finished take (the engine's flush gave it). */
     val last: Boolean = false,
+    /** SDK 4.0.5: the take moved to the accelerator at this point by a live promotion, the chunks from
+     *  this index on are the accelerator's and none is handed out again; set on the last CPU chunk, or on the first
+     *  chunk after it when that came in another call. -1 for every other chunk. */
+    val liveSwap: Int = -1,
 ) {
     /** The chunk's decoded layer (top-1, runner-up, margin per CTC frame, and [topK] ranked entries per
      *  head), timed within the take. */

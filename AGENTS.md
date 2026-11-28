@@ -136,9 +136,9 @@ hands out its weights or keys. The SDKs around it are open source.
 | Repository | What it is | Platforms | Install |
 | - | - | - | - |
 | [tajweedformer-android](https://github.com/Quran-Lab/tajweedformer-android) | Kotlin SDK (AAR), the exact CPU engine on every phone | Android 8.0+ on arm64-v8a and armeabi-v7a | Maven Central `ai.quranlab:tajweedformer:4.0.3` |
-| [tajweedformer-apple](https://github.com/Quran-Lab/tajweedformer-apple) | Swift SDK: Neural Engine (CoreML) with the exact CPU engine as fallback | iOS 15+, macOS 12+, Apple silicon | SwiftPM, `from: "4.0.3"`, product `TajweedFormer` |
+| [tajweedformer-apple](https://github.com/Quran-Lab/tajweedformer-apple) | Swift SDK: Neural Engine (CoreML) with the exact CPU engine as fallback | iOS 15+, macOS 12+, Apple silicon | SwiftPM, `from: "4.0.5"`, product `TajweedFormer` |
 | [tajweedformer-web](https://github.com/Quran-Lab/tajweedformer-web) | Web SDK: a hosted loader, and the engine in Quran Lab's frame on your page | Browsers, and Node for desktop apps | `<script src="https://web.quranlab.ai/4/loader.js">`, or `npm install @quran-lab/tajweedformer` |
-| [tajweedformer-c](https://github.com/Quran-Lab/tajweedformer-c) | C library and CLI | Windows, Linux (x86-64) | CMake `FetchContent`, tag 4.0.2 |
+| [tajweedformer-c](https://github.com/Quran-Lab/tajweedformer-c) | C library and CLI | Windows, Linux (x86-64) | CMake `FetchContent`, tag 4.0.3 |
 | [tajweedformer-flutter](https://github.com/Quran-Lab/tajweedformer-flutter) | Flutter plugin over the Android and Apple SDKs | Android and iOS | pub.dev, `flutter pub add quranlab_tajweedformer` |
 
 The model is Quran-Lab/tajweedformer-v4 (`sdk/v4.0`), encrypted end to end, hosted by Quran Lab and served by
@@ -156,7 +156,7 @@ dependencyResolutionManagement { repositories { google(); mavenCentral() } }
 dependencies { implementation("ai.quranlab:tajweedformer:4.0.3") }
 ```
 
-
+Maven Central serves 4.0.3 today. 4.0.5 follows there once it is released; the quick start below is the same for both.
 
 The AAR carries the Quran Lab Core (`libqlcore.so`) and depends on LiteRT 2.2.0, kept for NPU builds; at 4.0's launch
 every phone runs the Core's CPU engine. Then add your app's signing certificates on your Android key's page at
@@ -239,7 +239,7 @@ Events come beside the chunks (`session.events`, a `Flow<TajweedEvent>`):
 | `SpeechEnded(atMs, silenceMs)` | Silence after speech: 1500 ms, or `endOnSilenceMs` when that is set | Goes on; with `endOnSilenceMs` it finishes here |
 | `Interrupted(cause)` | `listen` only. `INTERRUPTION`: a call, or another app took the audio. `ROUTE_CHANGE`: headphones in or out | Paused until `Resumed`, or goes on (route change) |
 | `Resumed` | The interruption is over | Goes on |
-| `BackendChanged(backend, fromChunk)` | The take moved from the accelerator to the CPU. Chunks from `fromChunk` on are delivered again and replace the ones the app has | Goes on |
+| `BackendChanged(backend, fromChunk)` | The take's backend changed; chunks from `fromChunk` on come from it. After a failover (accelerator to CPU) they are delivered again and replace the ones the app has; after a live promotion (CPU to NPU, SDK 4.0.5) none had been delivered, so nothing comes again | Goes on |
 | `Ended(reason, error)` | The take ended without the app's `finish()`: `SILENCE`, `BACKGROUND`, `INTERRUPTED`, `SOURCE_END`, `ERROR` | Finished: `finish()` returns its Heads |
 
 `session.finish()` returns the take's `TajweedHeads`: every selected head over the whole take and its final decoded
@@ -409,13 +409,26 @@ of it has arrived.
 was cut went on at the app's next start from the ranges that were complete, and a download went on to its end
 after the app was left (Home), in the app's own process, with the job described here. With the download the SDK
 enqueues one WorkManager job: no new permission (WorkManager is a dependency of the SDK since 2.0.0), no foreground
-service, no notification, nothing in the app's manifest. The job is meant to go on with the download when the
-learner leaves the app, in the app's process or, after that process has ended, in a new one, from the ranges that
-are complete; it keeps the call's network rule and every rule of a model request, ends on a refusal, the daily
-limit or a storage error, and is called off by `client.removeModels()`. Going on after the app's process has ended
-depends on the phone maker's system letting a scheduled job start the app. The one phone tried refused it; the
-download then continues at the app's next start, from the same ranges. This path is exercised only on the JVM, with
-a stand-in for WorkManager. On the desktop JVM there is no such job: the process is the app.
+service, no notification, nothing in the app's manifest. From Android 12 the job is expedited. The job goes on with
+the download when the learner leaves the app, in the app's process or, after that process has ended, in a new one,
+from the bytes on the phone, with every rule of a model request. A job already queued or running is kept, and the job
+does not give up while the download is owed: a run the system stops keeps its bytes and is tried again. Going on
+after the app's process has ended depends on the phone maker's system letting a scheduled job start the app; the one
+phone tried refused it.
+
+**The download goes on at the next start.** A Client made while a download is owed goes on with it at once, on a
+thread of its own, from the bytes on the phone, without waiting for `model()` or `prefetch()` and without asking for
+the config first; a `prefetch()` made meanwhile reports that download's progress. Every download is owed this way:
+the model's files, another context's files for a session on it, the reference data, and the accelerator program the
+SDK fetches by itself. The app's come first, and the program never holds a call of the app. When no lease in force
+names the model's folder, the lease is asked beside the first request, not before it, and nothing is installed until
+its answer names that folder. The bytes already on the phone are checked beside the transfer, not read whole before
+it, and a file whose bytes turn out wrong is fetched again from its first byte at once. A download is owed until it is
+complete, until `client.removeModels()`, or until Quran Lab stops the model: a failure, no network, a cancelled call
+or the Client's close keep it. An app that makes its Client while the job's own Client runs gets its own Client, not
+`client_exists`: the job's Client is closed and the new one goes on with the download. A whole file that replaced the
+bytes on the phone (the file changed on the server) keeps what arrived when it is cut, and goes on from there. On the
+desktop JVM there is no job: the process is the app.
 
 `client.diagnose()` says which protocol the last model request ran on (`downloadProtocol`: `http/1.1`, or null
 before the first model request of the process; the SDK's HTTP stack speaks HTTP/1.1 only). It is kept in memory,
@@ -457,8 +470,31 @@ Since 3.1.0 the SDK depends on Google's Play Integrity library (`com.google.andr
 gets it through the SDK. Why: Quran Lab can ask, before it sends the model or takes a shared recording, for proof
 that the request comes from the app as Google Play delivered it, on a real device. The SDK asks Play for an
 integrity token only when Quran Lab's signed config gives it Quran Lab's Cloud project number for that; without it
-the SDK asks Play for nothing and its token is unattested, as before. Where Play services are missing or Play
-cannot answer, the SDK continues unattested. The app sets nothing: there is no manifest entry for it any more.
+the SDK asks Play for nothing and its token is unattested, as before. Where Play services are missing, the SDK
+continues unattested. Where Play cannot answer for the moment, the install's attestation is tried again (below), and
+it never goes on unattested for that. The app sets nothing: there is no manifest entry for it any more.
+
+Strict apps are the exception (SDK 4.0.5). Every app registered from 23 November 2026 on is strict: its production
+installs get the model only once they are attested, by hardware key attestation that names one of the app's signing
+certificates, or by Play. An install that is not gets `server_rejected` with the reason `lease_attestation_required`,
+and the error's fix says what to do: register the SHA-256 fingerprints of your app signing key and upload key (Play
+Console, App integrity) on the app's production key at https://sdk.quranlab.ai/keys; on an emulator use the
+development key. A lease the install already holds keeps working until it ends. For 10 minutes after that answer the
+SDK gives the same error without asking again, unless the app's version or build changed, and an unattested install
+attests again when the app is updated, once it holds no lease that could still open the model.
+
+From SDK 4.0.5 nothing waits for the attestation where the app does not need it: the model is asked for at once,
+and the attestation is tried in the call once; when it cannot be had at that moment, the install goes on unattested
+and the SDK keeps trying in the background, at the next app start or model open, and as soon as the phone's network
+comes back (any network: nothing waits for Wi-Fi). Once it succeeds, the install takes the full lease at once. In a
+strict app (Quran Lab's settings say so), an install attests before it asks for its lease, and a moment without
+network does not leave it unattested: a failed attestation is tried again a few times within the call; then the call
+fails as usual (`needs_connection` when nothing answered) and the SDK keeps trying in the background in the same way,
+with the same key, and makes no unattested certificate meanwhile. A lease the install holds keeps opening the model
+while it does. An install refused with `lease_attestation_required` whose certificate is unattested, on a phone that can
+attest, attests and asks again at once. A phone that cannot attest (no usable hardware attestation and no Play
+Integrity, or Play not on the phone) goes on unattested, and its lease request says why. `diagnose().protected.attestation`
+says where an install stands (`attested`, `pending`, `unattested` with its reason, `none`).
 
 ### The engines, in the Core
 
@@ -477,6 +513,36 @@ Pixel 10's launch firmware), is tried again after an SDK or OS update or 30 days
 on it is fed from the recognizer's own thread, never the audio callback. A take whose accelerator fails goes on on the
 CPU from its start (`BackendChanged`), and later takes run on the CPU. `TajweedSessionOptions(backend = CPU)` keeps a
 take on the CPU.
+
+**Live promotion (SDK 4.0.5).** A take that starts on the CPU engine while a promoted build is still loading (a take
+started right after `client.model()`) moves to the NPU during the take once the build is ready: the SDK rebuilds the
+NPU's state from the take's own audio (its last 30 seconds) on a thread of its own, beside the CPU engine, checks a
+window of chunks of both against the build's signed tolerance, and switches at the next chunk boundary where no letter
+is open (8 seconds of audio at most). The chunks handed out before the switch stay the CPU engine's; the ones after it
+come from the NPU, each once, and `BackendChanged(backend, fromChunk)` says where. Nothing is handed out again. It
+never happens in a stall (chunks late, or an interruption), in battery saver, below 20 % battery when not charging,
+when the phone is hot (thermal status MODERATE or above), in the last minute of a take's 20, within 10 seconds of a
+clip's end, twice in a take, or for a take that asked for the CPU engine. Any trouble before the switch leaves the take
+on the CPU engine as if nothing happened; after it the failover above applies. While a build may become ready during a
+take, the SDK keeps that take's audio from its first sample (at the take's sample rate: 3.84 MB a minute at 16 kHz,
+11.5 MB at 48 kHz, outside the app's Java heap on Android 8.1 and later), as it does for every take on the NPU, and
+lets it go once the take can no longer switch. A phone that cannot give memory for it never ends the take: it keeps
+nothing more and the take stays where it is (`diagnose()` says so under `backend.live.audio`). Quran
+Lab's signed config can turn it off (`flags.live_promotion` false); `diagnose()` says the last attempt
+(`backend.live`).
+
+On a phone the build has an NPU program for, an install whose lease allows no accelerator programs (an install
+Quran Lab has not attested) downloads no program and runs on the CPU engine, and `model.backend` gives the reason
+`not_attested`. A later lease that allows programs ends it.
+
+**A lock or a switch of app during the preparation (SDK 4.0.5).** Android's cached-apps freezer stops an app's process
+soon after it leaves the foreground, the NPU program's preparation included, and the preparation's time limit then runs
+out when the process comes back. A preparation that fails while the device locked or the app left the foreground (or
+with the device locked or the app in the background when it ends) is no longer counted against the build: no attempt
+ends, nothing is held, and nothing is reported as a failure. The SDK waits for the device to be unlocked and the app to
+be in front, then prepares again, at most 3 times in a run; after that the CPU engine serves until the next run goes on
+from there. A build already promoted whose loading is cut so stays promoted and loads again at the next run. The
+promotion telemetry counts each such cut apart, under `not_now`.
 
 **LiteRT, the app's own.** The AAR does not bring LiteRT, so an app builds with the Android Gradle plugin 9 with no
 extra setting and its APK carries no LiteRT. To use the NPU once a program is served, add it:
@@ -650,7 +716,8 @@ on the desktop JVM (`TajweedClient(key, storage)`).
 A take holds at most 20 minutes of audio: at the limit it ends by itself (`Ended(LIMIT)`) with its Heads kept for
 `finish()`, and a `push` after it is `session_closed`. `chunks` and `events` keep at most 256 chunks and 64 events
 for a collector that is late and drop the oldest; the last chunk and `Ended` are never the ones dropped, every
-chunk has the whole take decoded, and `finish()` returns every Head. `client.diagnose()` counts dropped chunks.
+chunk has the whole take decoded, and `finish()` returns every Head. `client.diagnose()` counts dropped chunks. A gap
+in `chunk.index` shows at once that chunks were dropped.
 
 ## How it works
 

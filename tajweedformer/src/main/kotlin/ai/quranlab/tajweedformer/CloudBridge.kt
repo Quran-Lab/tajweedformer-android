@@ -61,8 +61,17 @@ internal class CloudBridge(
         // version "" (the sample clips too, which 4.0 fetches with their build), and the server refused the whole report
         if (result.revision.isEmpty()) return
         val profile = if (result.role.startsWith("npu")) "$profilePrefix-npu" else "$profilePrefix-cpu"
-        cloud.onDownload(TajweedObserver.Download(ModelIds.version(result.revision), profile, result.networkBytes, result.ok, result.resumedFrom > 0,
+        // 38.8 (SDK 4.0.5): `resumed` is counted once per download, at its end ([onDownloadEnded]), not per file
+        cloud.onDownload(TajweedObserver.Download(ModelIds.version(result.revision), profile, result.networkBytes, result.ok, false,
             ModelIds.build(result.revision), if (result.ok) null else result.failureReason ?: "other"))
+    }
+
+    override fun onDownloadEnded(end: DownloadEnd) {
+        if (end.revision.isEmpty()) return
+        val profile = if (end.role.startsWith("npu")) "$profilePrefix-npu" else "$profilePrefix-cpu"
+        cloud.onDownloadEnded(TajweedObserver.DownloadEnded(ModelIds.version(end.revision), profile, ModelIds.build(end.revision),
+            resumed = end.keptBytes > 0, resumedKb = end.keptBytes / 1000, continued = end.continued, handed = end.handed,
+            resumeMs = end.resumeMs, restarted = end.restarted))
     }
 
     override fun onSessionStart(session: SessionInfo) {

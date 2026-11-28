@@ -77,6 +77,12 @@ internal class HttpResponse(val status: Int, val headers: Map<String, String>, v
     /** 28.5: the largest Retry-After of the hosts, when every host was unreachable and this is the first host's answer. */
     @Volatile var retryAfterMax: Int? = null
 
+    /** SDK 4.0.5: what the transport measured of this answer, or null (a transport that cannot tell). */
+    @Volatile var timing: ConnTiming? = null
+
+    /** 28.11 item 2: a route's held answer, given again without a request (40.2: it ends a call's tries as a slow down). */
+    @Volatile var held: Boolean = false
+
     fun header(name: String): String? = headers[name.lowercase()]
 
     /** The body as a JSON object, or null. */
@@ -102,24 +108,67 @@ internal class HttpResponse(val status: Int, val headers: Map<String, String>, v
 }
 
 /**
- * Contract 28.3 item 6 (SDK 4.0.1): a host has [ms] to connect, TCP and TLS together. `HttpURLConnection`'s
- * `connectTimeout` bounds the TCP connect alone: a host that takes the connection and then stalls the TLS handshake would
- * hold the request until the read timeout (60 s on the API, 30 s on a model file) before the next host is asked. So
+ * Contract 37.3 (SDK 4.0.5): one answer as the transport measured it: from before `connect()` to the body's last byte
+ * ([totalMs]); whether its connection was [reused] (null: cannot tell), and a new connection's [connectMs]; its HTTP
+ * version ([protocol], `http/1.1`, `h2`, `h3`, as [ai.quranlab.tajweedformer.HttpResponse.protocolOf] names it).
+ */
+internal class ConnTiming(val totalMs: Double, val reused: Boolean?, val connectMs: Double?, val protocol: String?)
+
+/** A body that ended before its length or stalled after the answer's status (37.3 item 2: `cut`): no status for the
+ *  route, but its class is not a missing connection. */
+internal class BodyCut(val status: Int, cause: IOException) : IOException("the answer's body ended early: ${cause.message}", cause)
+
+/**
+ * Contract 28.12 (SDK 4.0.5, 2026-11-28): the hedged connect. To 4.0.4 a host had 5 s to connect (28.3 item 6) and was
+ * cut then; on networks where a connect takes 5 to 30 s every host was cut in turn and the request failed while the
+ * network worked. Now a slow host is never cut: [hedgeMs] after the last start with nothing connected, the next host
+ * starts beside it ([HedgePlan]), the request goes out on the first connection only, and the request has [budgetMs].
+ */
+internal object SlowConnect {
+    /** `HEDGE_S`: the next host starts this long after the last start while no attempt carries the request. A test build
+     *  may set it; a released build may not. */
+    @Volatile @JvmField var hedgeMs: Long = 5_000
+
+    /** `BUDGET_S`: no start and no connect after this from the request's start (or [hedgeMs] after the last host's
+     *  start, when later). Also the whole connect's bound of a request that is not raced. A test build may set it. */
+    @Volatile @JvmField var budgetMs: Long = 30_000
+
+    /** `NO_PROGRESS_S` (28.12 item 13, SPEC 16.2): a model file's time without a new byte, across its requests, before
+     *  the call ends `download_failed`. A test build may set it. */
+    @Volatile @JvmField var noProgressMs: Long = 60_000
+
+    /** `ADDRESS_S`: `HttpURLConnection.connectTimeout`, the platform's bound per address of a host (it tries a host's
+     *  addresses one after another): a dead address does not hold the host for the whole budget, and a lossy
+     *  handshake still gets its fourth SYN, at 7 s. */
+    const val ADDRESS_MS = 10_000
+}
+
+/** A connect (the name, TCP and TLS) that had not finished at its bound: 24.3's reason `connect_timeout`, 34.9.1's class
+ *  `timeout`. */
+internal class ConnectTimeout(ms: Long, cause: Throwable? = null) : IOException("no connection within $ms ms (TCP and TLS)", cause)
+
+/**
+ * The whole connect of a request that is not raced (a body file, a stand-in transport, the launch's warm-up) within
+ * [ms], TCP and TLS together: `HttpURLConnection`'s `connectTimeout` bounds one address's TCP connect alone, so a host
+ * that takes the connection and then stalls the TLS handshake would hold the request until the read timeout. So
  * `connect()` (TCP, then TLS on https) is ended at [ms] by closing the connection from a watch thread, and the request
- * fails as one that got no answer at all (`network`, 24.3).
+ * fails with [ConnectTimeout]. From 28.12 [ms] is the budget, not 28.3 item 6's 5 s.
  */
 internal fun HttpURLConnection.connectWithin(ms: Int) {
     val done = java.util.concurrent.atomic.AtomicBoolean(false)
     val late = java.util.concurrent.atomic.AtomicBoolean(false)
-    val watch = ConnectWatch.at(ms) {
+    val watch = ConnectWatch.at(ms.toLong()) {
         if (!done.get()) {
             late.set(true)
             try { disconnect() } catch (_: Exception) {}
         }
     }
-    val tooLate = { why: Throwable? -> IOException("no connection within $ms ms (TCP and TLS)", why) }
+    val tooLate = { why: Throwable? -> ConnectTimeout(ms.toLong(), why) }
     try {
         connect()
+    } catch (e: java.net.SocketTimeoutException) {
+        // the platform's bound per address ended the connect (28.12 item 7)
+        throw ConnectTimeout(ms.toLong(), e)
     } catch (e: IOException) {
         throw if (late.get()) tooLate(e) else e
     } catch (e: RuntimeException) {
@@ -138,8 +187,104 @@ internal object ConnectWatch {
         Thread(r, "tajweedformer-connect").apply { isDaemon = true }
     }
 
-    fun at(ms: Int, f: () -> Unit): java.util.concurrent.ScheduledFuture<*> =
-        timer.schedule(f, ms.toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
+    fun at(ms: Long, f: () -> Unit): java.util.concurrent.ScheduledFuture<*> =
+        timer.schedule(f, ms, java.util.concurrent.TimeUnit.MILLISECONDS)
+}
+
+/**
+ * Contract 28.12: one host's attempt of a request. Its connection is opened and configured for the request (the same
+ * method and headers on every host), connected apart from it ([connect]: the name, TCP and TLS; nothing of the request is
+ * sent, since a buffered body and its headers go out only when the transport writes them), then handed to the transport
+ * that sends the request on it ([ConnectHandoff]). An attempt that is not used is [close]d without a byte of the
+ * request. [failure]: the attempt failed; the transport throws it for that host, so the request's own code reads it.
+ */
+internal class Preconnected private constructor(
+    val url: String,
+    val method: String,
+    val headers: Map<String, String>,
+    internal val conn: java.net.HttpURLConnection?,
+    val failure: IOException?,
+) {
+    /** connect()'s own time, ms; -1 before it connected. */
+    @Volatile var connectMs: Double = -1.0
+        private set
+
+    /** Blocking: the name, TCP and TLS. Throws when it cannot connect, or when [close] ended it. */
+    fun connect() {
+        val t = System.nanoTime()
+        try {
+            conn!!.connect()
+        } catch (e: RuntimeException) {
+            // a connection closed from another thread can fail with an exception that is no IOException
+            throw IOException("the connection was ended (${e.javaClass.simpleName})", e)
+        }
+        connectMs = (System.nanoTime() - t) / 1e6
+    }
+
+    fun close() {
+        try { conn?.disconnect() } catch (_: Exception) {}
+    }
+
+    fun matches(url: String, method: String, headers: Map<String, String>): Boolean =
+        this.url == url && this.method == method && this.headers == headers
+
+    companion object {
+        fun of(url: String, method: String, headers: Map<String, String>, conn: java.net.HttpURLConnection) =
+            Preconnected(url, method, headers, conn, null)
+
+        /** An attempt that failed: the transport throws [e] for its host. */
+        fun failed(e: IOException) = Preconnected("", "", emptyMap(), null, e)
+    }
+}
+
+/**
+ * Contract 28.12: how a request across the hosts ([Endpoints.request]) hands a host's attempt to the transport that sends
+ * the request on it, on the thread that sends it (the request's own code, its counts and its thread's abort, run there
+ * as before). A transport takes the attempt made for exactly its request ([take]); one made for another is closed.
+ */
+internal object ConnectHandoff {
+    private val current = ThreadLocal<Preconnected?>()
+
+    fun <T> with(p: Preconnected, f: () -> T): T {
+        val before = current.get()
+        current.set(p)
+        try {
+            return f()
+        } finally {
+            current.get()?.takeIf { it !== before && it.failure == null }?.close()
+            if (before == null) current.remove() else current.set(before)
+        }
+    }
+
+    /** The attempt handed for the request to [url] with [method] and [headers], once; a failed one whatever the request. */
+    fun take(url: String, method: String, headers: Map<String, String>): Preconnected? {
+        val p = current.get() ?: return null
+        current.set(null)
+        if (p.failure != null || p.matches(url, method, headers)) return p
+        p.close()
+        return null
+    }
+}
+
+/**
+ * A request's whole-connect bound where its caller keeps a shorter one: section 35's ranges keep 4.0.5's 5 s (contract
+ * 28.12 item 1: ranges keep their own rules), and each request of a model file has what is left of the request's
+ * budget (28.12 item 6). Read by the model transport on the thread that makes the request, as an upper bound.
+ */
+internal object ConnectBound {
+    private val current = ThreadLocal<Int?>()
+
+    fun <T> with(ms: Int, f: () -> T): T {
+        val before = current.get()
+        current.set(ms)
+        try {
+            return f()
+        } finally {
+            if (before == null) current.remove() else current.set(before)
+        }
+    }
+
+    fun current(): Int? = current.get()
 }
 
 /** The network, replaceable in tests. Throws [IOException] when no response came. */
@@ -151,34 +296,76 @@ internal fun interface HttpTransport {
 /**
  * [HttpURLConnection], available on Android and the JVM without a dependency. Never sends an
  * `Origin` header (an `apps` key with one is refused), never follows redirects, never caches.
+ *
+ * SDK 4.0.5 (plan A2): an answer's body is read whole and its stream closed, and the connection is left to the
+ * platform's keep-alive pool (`disconnect()` only for a request that failed or was ended): the next request to the host
+ * goes on the same connection, without a new DNS, TCP and TLS. To 4.0.4 every API call disconnected, which can close the
+ * socket. [pool] false is 4.0.4's way (tests measure the two).
+ *
+ * Contract 28.12 (SDK 4.0.5): a request across the hosts races its hosts' connects ([attempt], [Endpoints.request]) and
+ * sends on the first that connects; this transport then takes that connection ([ConnectHandoff]) instead of making one.
  */
 internal class UrlConnectionTransport(
-    /** 28.3 item 6: a host has 5 s to connect; the next host is asked after it. */
-    private val connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+    /** The whole connect's bound of a request that is not raced (28.12: the budget). 4.0.4's bound of 28.3 item 6 was
+     *  [CONNECT_TIMEOUT_MS], one host at a time (tests reproduce it with [hedged] false). */
+    private val connectTimeoutMs: Int = SlowConnect.budgetMs.toInt(),
     private val readTimeoutMs: Int = 60_000,
+    private val pool: Boolean = true,
+    /** 28.12: whether a request's connects may be raced across its hosts ([attempt]); false: one host at a time. */
+    val hedged: Boolean = true,
 ) : HttpTransport {
-    override fun send(request: HttpRequest): HttpResponse {
+    /**
+     * 28.12: [request]'s connection, opened and configured, to be connected apart ([Preconnected.connect]) and raced;
+     * null where it cannot be: a body file goes out in fixed-length streaming mode, whose headers leave with the connect.
+     */
+    fun attempt(request: HttpRequest): Preconnected? {
+        if (!hedged || request.bodyFile != null) return null
+        return Preconnected.of(request.url, request.method, request.headers, open(request))
+    }
+
+    /** [request]'s connection, configured and not connected. */
+    private fun open(request: HttpRequest): HttpURLConnection {
         val c = URL(request.url).openConnection() as HttpURLConnection
+        c.instanceFollowRedirects = false
+        c.useCaches = false
+        // 28.12 item 7: the platform's bound per address of the host; the whole connect has the budget
+        c.connectTimeout = minOf(SlowConnect.ADDRESS_MS, connectTimeoutMs)
+        c.readTimeout = readTimeoutMs
+        c.requestMethod = request.method
+        for ((k, v) in request.headers) c.setRequestProperty(k, v)
+        val file = request.bodyFile
+        if (file != null) {
+            // segments stream from disk with their length (never chunked: the storage refuses that)
+            c.doOutput = true
+            c.setFixedLengthStreamingMode(file.length())
+        } else if (request.body != null) {
+            // small JSON bodies are buffered: in streaming mode a 401's body (its error code) is lost. Buffered, nothing of
+            // the request leaves with the connect (28.12 item 4)
+            c.doOutput = true
+        }
+        return c
+    }
+
+    override fun send(request: HttpRequest): HttpResponse {
+        // 28.12: the connection a race made for this request (its host connected first), or the race's failure for it
+        val pre = ConnectHandoff.take(request.url, request.method, request.headers)
+        pre?.failure?.let { throw it }
+        val c = pre?.conn ?: open(request)
         val abort = request.abort
+        // 37.3: from before connect() to the body's last byte, and connect()'s own time
+        val t0 = System.nanoTime()
+        val connect = LongArray(1)
+        var ok = false
         try {
             if (abort != null) {
                 if (abort.aborted) throw IOException(ENDED)
                 // closing the connection ends a write, or a wait for the answer, on this thread
                 abort.inFlight { c.disconnect() }
             }
-            c.instanceFollowRedirects = false
-            c.useCaches = false
-            c.connectTimeout = connectTimeoutMs
-            c.readTimeout = readTimeoutMs
-            c.requestMethod = request.method
-            for ((k, v) in request.headers) c.setRequestProperty(k, v)
             val file = request.bodyFile
             val bytes = request.body
             if (file != null) {
-                // segments stream from disk with their length (never chunked: the storage refuses that)
-                c.doOutput = true
-                c.setFixedLengthStreamingMode(file.length())
-                connected(c, abort)
+                connected(c, abort, connect, pre)
                 c.outputStream.use { o ->
                     file.inputStream().use { input ->
                         // in small blocks: an ended request hands the system no more than the block it is in, and
@@ -193,41 +380,59 @@ internal class UrlConnectionTransport(
                     }
                 }
             } else if (bytes != null) {
-                // small JSON bodies are buffered: in streaming mode a 401's body (its error code) is lost
-                c.doOutput = true
-                connected(c, abort)
+                connected(c, abort, connect, pre)
                 c.outputStream.use { it.write(bytes) }
             } else {
-                connected(c, abort)
+                connected(c, abort, connect, pre)
             }
             if (abort?.aborted == true) throw IOException(ENDED)
             val status = c.responseCode
             val stream: InputStream? = if (status >= 400) c.errorStream else try { c.inputStream } catch (_: IOException) { c.errorStream }
-            val body = stream?.use { it.readBytes() } ?: ByteArray(0)
+            // read whole and closed: the connection goes back to the pool (A2); a body that ends early after the status is
+            // a cut (37.3 item 2)
+            val body = try { stream?.use { it.readBytes() } ?: ByteArray(0) } catch (x: IOException) { throw BodyCut(status, x) }
+            val length = c.contentLengthLong
+            if (length >= 0 && body.size < length && c.requestMethod != "HEAD" && status != 204 && status != 304) {
+                throw BodyCut(status, IOException("the body ended at ${body.size} of $length bytes"))
+            }
             val headers = HashMap<String, String>()
             for ((k, v) in c.headerFields) if (k != null && v != null && v.isNotEmpty()) headers[k.lowercase()] = v.last()
             // an answer that still came after the request was ended is not given out
             if (abort?.aborted == true) throw IOException(ENDED)
-            return HttpResponse(status, headers, body)
+            val total = (System.nanoTime() - t0) / 1e6 + (pre?.connectMs?.coerceAtLeast(0.0) ?: 0.0)
+            val cms = connect[0] / 1e6
+            val reused = cms < ApiCounts.REUSED_UNDER_MS
+            val protocol = ai.quranlab.tajweedformer.HttpResponse.protocolOf(headers["x-android-selected-protocol"], c.getHeaderField(0))
+            ok = true
+            return HttpResponse(status, headers, body).also {
+                it.timing = ConnTiming(total, reused, if (reused) null else cms, protocol.takeIf { p -> p != ai.quranlab.tajweedformer.HttpResponse.UNKNOWN_PROTOCOL })
+            }
         } finally {
             abort?.inFlight(null)
-            c.disconnect()
+            // A2: a request that failed or was ended lets its connection go; one read whole leaves it to the pool
+            if (!ok || !pool || abort?.aborted == true) c.disconnect()
         }
     }
 
     /**
      * A request that can be ended connects first: closing a connection that does not exist yet ends nothing, so an
-     * end that came while it was connecting is seen here, before anything of the request is sent.
+     * end that came while it was connecting is seen here, before anything of the request is sent. Connected within the
+     * budget, TCP and TLS ([connectWithin]), unless a race connected it already ([pre]: its connect's own time).
      */
-    /** Connected within the host's time, TCP and TLS ([connectWithin], 28.3 item 6); then a request the app's thread
-     *  ended fails as ended. */
-    private fun connected(c: HttpURLConnection, abort: HttpAbort?) {
-        c.connectWithin(connectTimeoutMs)
+    private fun connected(c: HttpURLConnection, abort: HttpAbort?, took: LongArray, pre: Preconnected?) {
+        if (pre != null) {
+            took[0] = (pre.connectMs.coerceAtLeast(0.0) * 1e6).toLong()
+        } else {
+            val t = System.nanoTime()
+            c.connectWithin(connectTimeoutMs)
+            took[0] = System.nanoTime() - t
+        }
         if (abort?.aborted == true) throw IOException(ENDED)
     }
 
     companion object {
-        /** Contract 28.3 item 6 (SDK 4.0.1): the time a host has to connect (TCP, and TLS where the platform bounds it). */
+        /** Contract 28.3 item 6 (SDK 4.0.1 to 4.0.4): the time a host had to connect, TCP and TLS. Replaced by 28.12's
+         *  hedged connect ([SlowConnect]); tests reproduce 4.0.4 with it. */
         const val CONNECT_TIMEOUT_MS = 5_000
 
         private const val ENDED = "the request was ended"
@@ -351,6 +556,10 @@ internal class CloudException(
 
     /** 28.5: the largest Retry-After any host gave, when every host was unreachable. */
     @Volatile var retryAfterMax: Int? = null
+
+    /** SDK 4.0.5: every host answered with a 2xx that failed this check (the first host's); [api] then
+     *  carries its status and the check as its code. */
+    @Volatile var check: String? = null
 
     /** No answer because the system does not let the app use the network (no INTERNET permission). */
     val notPermitted: Boolean get() = cause is ai.quranlab.tajweedformer.NetworkNotPermitted

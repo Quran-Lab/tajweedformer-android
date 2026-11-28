@@ -267,12 +267,18 @@ class HostCountsTest : OpenChecked() {
         assertEquals(PerHostCounts.TTFB_MS.toList(), (vectors["ttfb_buckets_ms"] as List<*>).map { (it as Number).toLong() })
         assertEquals(PerHostCounts.KBPS.toList(), (vectors["kbps_buckets"] as List<*>).map { (it as Number).toLong() })
         val cases = vectors["cases"] as List<Map<String, Any?>>
-        assertEquals(11, cases.size)
+        // 34.6's 11
+        assertEquals(36, cases.size)
         // the test's reading of the server's rules gives every case's verdict
         for (c in cases) assertEquals(c["name"] as String, c["accepted"], serverTakes(c["hosts"]))
-        // each accepted body, built by the SDK from the same counts (4.0.2 has no hedge and no slow switch: 0)
-        for (c in cases.filter { it["accepted"] == true }) {
-            val want = (c["hosts"] as List<Map<String, Any?>>).map { h -> norm(h + mapOf("hedged" to 0, "slow_switches" to 0)) }
+        // each accepted body of 34.6, built by the SDK from the same counts (4.0.2 has no hedge and no slow switch: 0),
+        // without 34.9's fields (their switch off); 34.9's and 34.9.7's cases are Steering49VectorsTest's
+        val was = PerHostCounts.sendFailProto
+        PerHostCounts.sendFailProto = false
+        try {
+        for (c in cases.take(11).filter { it["accepted"] == true }) {
+            // 4.0.5 counts hedged and slow_switches (34.4, 35): the vector's own values
+            val want = (c["hosts"] as List<Map<String, Any?>>).map { h -> norm(h) }
             assertTrue(c["name"] as String, serverTakes(want))
             val a = DayAggregate()
             for (h in c["hosts"] as List<Map<String, Any?>>) {
@@ -284,8 +290,11 @@ class HostCountsTest : OpenChecked() {
             val got = ((body?.get("hosts") as? List<Map<String, Any?>>) ?: emptyList()).map { norm(it) }
             assertEquals(c["name"] as String, want, got)
         }
+        } finally {
+            PerHostCounts.sendFailProto = was
+        }
         // the refused ones' inputs, through the recorder: what it builds is taken
-        for (c in cases.filter { it["accepted"] == false }) {
+        for (c in cases.take(11).filter { it["accepted"] == false }) {
             val t = Telemetry(temp())
             for (h in c["hosts"] as List<Map<String, Any?>>) {
                 val name = h["host"] as String
@@ -308,8 +317,12 @@ class HostCountsTest : OpenChecked() {
         }
     }
 
-    /** 34.6's closed body as the server reads it: at most 8 entries of exactly these fields, allow-list hosts once each. */
-    private fun serverTakes(hosts: Any?): Boolean {
+    /** 34.6's closed body as the server reads it (with 34.9's and 34.9.7's optional fields: [HostsRules]). */
+    private fun serverTakes(hosts: Any?): Boolean = HostsRules.takes(hosts)
+
+    /** 34.6's closed body as the server read it before 4.0.4: at most 8 entries of exactly these fields. */
+    @Suppress("unused")
+    private fun serverTakes402(hosts: Any?): Boolean {
         val l = hosts as? List<*> ?: return false
         if (l.size > PerHostCounts.MAX_HOSTS) return false
         val seen = HashSet<String>()

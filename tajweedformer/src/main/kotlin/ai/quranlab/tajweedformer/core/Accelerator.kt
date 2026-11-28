@@ -45,6 +45,26 @@ internal class AcceleratorPlan(
     /** 21.6 item 1: the lease in force allows no accelerator program: said as the config's deny list says a denial
      *  (the `denylist` demotion, once while it holds), never as a failure of the build. */
     val leaseNoAccel: () -> Unit = {},
+    /** SDK 4.0.5: `flags.live_promotion` as the signed config in force sends it (null when absent; only
+     *  `false` turns live promotion off). */
+    val liveFlag: () -> Any? = { null },
+    /** 30.2 items 6 to 8: battery saver, the battery and charging, the thermal status (read off the audio path). */
+    val conditions: () -> LiveConditions = { LiveConditions() },
+    /** 30.9: a take's tally, added to the day's `live` object of the key's promotions entry. */
+    val liveTally: (Map<String, Any?>) -> Unit = {},
+    /** The live promotion's constants: [LiveConstants.RELEASED] but in tests and the device proof ([LiveProof]). */
+    val liveConstants: LiveConstants = LiveConstants.RELEASED,
+    /** What live promotion did, line by line, for the device proof (null: nothing). */
+    val liveLog: ((String) -> Unit)? = null,
+    /** SDK 4.0.5: the device's locks and the app's leaving the foreground so far in this process
+     *  ([NotNowWatch]), read before and after the Core's prepare. */
+    val interruptions: () -> NotNowWatch.Count = { NotNowWatch.now },
+    /** 21.7: why the prepare cannot run now: `locked` (the device is locked), `background` (the app is out of the
+     *  foreground), or null. */
+    val away: () -> String? = { NotNowWatch.away() },
+    /** 21.7 item 3: one wait of at most the given ms for an unlocked device and the app in the foreground (it ends
+     *  early when the app comes back or the device is unlocked). */
+    val awaitBack: (Long) -> Unit = { ms -> NotNowWatch.await(ms) },
 ) {
     val kind: String get() = "npu:$soc"
 
@@ -150,6 +170,17 @@ internal interface AcceleratorHost {
 
     /** Told when a take falls back to the CPU (telemetry's failovers). */
     var onFailover: (String) -> Unit
+
+    /** SDK 4.0.5: what a take on the CPU engine needs to move to the accelerator mid-take once the build
+     *  is ready (live promotion); null: never (the app asked for the CPU engine, or no build). */
+    var live: LiveHooks?
+        get() = null
+        set(_) {}
+
+    /** A promotion attempt runs for this engine: its build may become ready during a take, which then keeps its audio. */
+    var liveLoading: Boolean
+        get() = false
+        set(_) {}
 }
 
 /**
@@ -217,7 +248,106 @@ internal data class PromotionInfo(
     /** The measure stage's medians, ms a chunk: the accelerator's and the CPU engine's (SDK 4.0). */
     val acceleratorMs: Double? = null,
     val cpuMs: Double? = null,
+    /** SDK 4.0.5: a live attempt's trouble took the promoted build back (`demoted`, reason `failover`);
+     *  no attempt and no failover is counted for it. */
+    val demoted: Boolean = false,
+    /** SDK 4.0.5: the Core's prepare was cut by the device's lock or the app's leaving ([NotNowWatch]
+     *  `locked`, `background`): counted in the entry's `not_now` only, never an attempt, a failure or a reason. */
+    val notNow: String? = null,
 )
+
+/**
+ * SDK 4.0.5: a stage that prepares the program (the Core's
+ * prepare: the decryption and the runtime's compile and load, of an attempt or of a promoted key at a start) that fails
+ * with `compile_error`, `compile_timeout`, `load_error` or `hang`, while the device locked or the app left the
+ * foreground during it, or with the device locked or the app in the background when it ends, is "not now": not a fault
+ * of the device or of the build. On Android the cached-apps freezer stops a process that left the foreground, a
+ * prepare included, and its deadline then fires when it thaws.
+ *
+ * This counts the device's locks and the app's leaving the foreground in this process, so a stage can tell whether one
+ * came while it ran, says whether the device is locked or the app in the background now, and gives a wait that ends
+ * early when the app comes back or the device is unlocked. Android feeds it (AndroidPlatform: the activity lifecycle,
+ * the screen and the keyguard); elsewhere the counts stay 0, the device is never locked and the app never away.
+ */
+internal object NotNowWatch {
+    data class Count(val locked: Int = 0, val background: Int = 0)
+
+    const val LOCKED = "locked"
+    const val BACKGROUND = "background"
+
+    /** The two whys, in the order of the server's `p2` doubles 15 and 16 (append only, never reorder). */
+    val WHY = listOf(LOCKED, BACKGROUND)
+
+    /** The failures of a prepare that a lock or the app's leaving can cause; any other end counts as before. */
+    val REASONS = setOf("compile_error", "compile_timeout", "load_error", "hang")
+
+    /** 21.7 item 3: a run runs a cut stage again at most this many times; the cut after that ends the run. */
+    const val RUNS_MAX = 3
+
+    /** One wait for an unlocked device and the foreground, and how many a run waits before it ends for now (Apple's
+     *  conditions recheck and maxConditionWaits: an hour). */
+    const val RECHECK_MS = 120_000L
+    const val WAITS_MAX = 30
+
+    /** The device is locked now (Android: KeyguardManager.isDeviceLocked). */
+    @JvmField @Volatile var lockedNow: () -> Boolean = { false }
+
+    /** The app is out of the foreground now (Android: no activity of the process started). */
+    @JvmField @Volatile var backgroundNow: () -> Boolean = { false }
+
+    private val lock = Object()
+    private var count = Count()
+
+    val now: Count get() = synchronized(lock) { count }
+
+    /** The device locked (Android: the screen went off with the device locked, or a secure keyguard was dismissed). */
+    fun locked() = synchronized(lock) { count = count.copy(locked = count.locked + 1) }
+
+    /** The app left the foreground (Android: the last activity stopped, not for a configuration change). */
+    fun left() = synchronized(lock) { count = count.copy(background = count.background + 1) }
+
+    /** The app is in the foreground again, or the device unlocked: the waits end. */
+    fun back() = synchronized(lock) { lock.notifyAll() }
+
+    /** `locked`, `background` or null, now. */
+    fun away(): String? = when {
+        try { lockedNow() } catch (_: Exception) { false } -> LOCKED
+        try { backgroundNow() } catch (_: Exception) { false } -> BACKGROUND
+        else -> null
+    }
+
+    /** Waits at most [ms], or until [back]. */
+    fun await(ms: Long) {
+        if (ms <= 0 || away() == null) return
+        synchronized(lock) {
+            try { lock.wait(ms) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        }
+    }
+
+    /** Why a prepare that failed with [reason] is not now: a lock since [seen] or the device locked now ([away]) is
+     *  `locked`, else the app's leaving since [seen] or the app away now `background`; null: it counts as before. */
+    fun why(reason: String?, seen: Count, now: Count, away: String?): String? = when {
+        reason !in REASONS -> null
+        now.locked != seen.locked || away == LOCKED -> LOCKED
+        now.background != seen.background || away == BACKGROUND -> BACKGROUND
+        else -> null
+    }
+}
+
+/**
+ * Test and device-proof switches of live promotion, never set by a released app: the flag in place of the
+ * signed config's (as the Apple SDK's `liveFlagOverride`), the config's `accel_deny` ignored (Tensor programs are denied
+ * for SDK 4.0 by the config), the constants (a held swap for the proof's soak), and a log of what the runner did.
+ */
+internal object LiveProof {
+    /** Set: `flags.live_promotion` is what it returns (null: absent), whatever the config says. */
+    @JvmField @Volatile var flagOverride: (() -> Any?)? = null
+    @JvmField @Volatile var ignoreAccelDeny: Boolean = false
+    @JvmField @Volatile var constants: LiveConstants? = null
+    @JvmField @Volatile var log: ((String) -> Unit)? = null
+    /** The build of a promotion becomes ready this much later than its prepare (ms; 0: at once). */
+    @JvmField @Volatile var holdPromoteMs: Long = 0
+}
 
 /**
  * The verdicts of the accelerator kept across starts (`<storage>/core/accel.json`), per `<build>:npu:<soc>:<context>`:
@@ -268,9 +398,70 @@ internal class AcceleratorRecords(private val file: File) {
         if (tries >= MAX_UNFINISHED) return false
         // a pass with the same dispatch library (or one of before the library was recorded) is carried over
         val passed = e?.get("state") == PASSED && (dispatch == null || e["dispatch"] == null || e["dispatch"] == dispatch)
-        m[key] = linkedMapOf("state" to PREPARING, "tries" to tries + 1, "was" to (if (passed) PASSED else e?.get("was")))
+        m[key] = linkedMapOf<String, Any?>("state" to PREPARING, "tries" to tries + 1, "was" to (if (passed) PASSED else e?.get("was")))
+            .apply { putAll(liveFields(e)) }
         write(m)
         true
+    }
+
+    /** SDK 4.0.5: what live promotion's trouble left on a key (the disagreements, the misses of the last
+     *  24 h, a transient backoff), carried over every later verdict but the build turned off for good. */
+    private fun liveFields(e: Map<*, *>?): Map<String, Any?> =
+        if (e == null) emptyMap() else LIVE_FIELDS.filter { e.containsKey(it) }.associateWith { e[it] }
+
+    /**
+     * Contract 30.6: a live attempt's trouble [kind] on [key] at [now], written as the failover's rule for the same
+     * trouble. Returns how the build is taken back, or null when it stays promoted:
+     * - `disagreement` (an exact replay outside the tolerance, as a confirmed blank disagreement): a transient demotion
+     *   ([LIVE_BACKOFF_MS], the build stays verified: loaded again after it with no golden test), `demoted`; a second one
+     *   turns the build off for the key, `failed`;
+     * - `deadline_miss` (3 windows outside the tolerance after a replay that was not exact): counted per take; demoted
+     *   only when misses happened in 3 takes within 24 h, else null;
+     * - `non_finite`, `out_of_range`: off for good for the key, `failed`;
+     * - anything else (`exception`, `deadline`): this process only (the 2.0.2 failover of this SDK), `process`.
+     */
+    fun liveTrouble(key: String, kind: String, now: Long): String? = synchronized(lock) {
+        val m = read()
+        val e = LinkedHashMap<String, Any?>()
+        (m[key] as? Map<*, *>)?.forEach { (k, v) -> e[k as String] = v }
+        if (e.isEmpty()) e["state"] = PASSED
+        val result = when (kind) {
+            "disagreement" -> {
+                val n = ((e["disagreements"] as? Number)?.toInt() ?: 0) + 1
+                e["disagreements"] = n
+                if (n >= 2) {
+                    e["state"] = FAILED
+                    e["why"] = "live promotion: a second disagreement with the CPU engine"
+                    e.remove("backoff_until")
+                    "failed"
+                } else {
+                    e["backoff_until"] = now + LIVE_BACKOFF_MS
+                    "demoted"
+                }
+            }
+            "deadline_miss" -> {
+                val misses = (e["live_misses"] as? List<*>).orEmpty().mapNotNull { (it as? Number)?.toLong() }
+                    .filter { now - it < LIVE_MISS_WINDOW_MS } + now
+                if (misses.size >= LIVE_MISS_TAKES) {
+                    e.remove("live_misses")
+                    e["backoff_until"] = now + LIVE_BACKOFF_MS
+                    "demoted"
+                } else {
+                    e["live_misses"] = misses
+                    null
+                }
+            }
+            "non_finite", "out_of_range" -> {
+                e["state"] = FAILED
+                e["why"] = "live promotion: $kind"
+                e.remove("backoff_until")
+                "failed"
+            }
+            else -> return "process"
+        }
+        m[key] = e
+        write(m)
+        result
     }
 
     /** Whether the last unfinished prepare of [key] had passed its golden test before. */
@@ -278,7 +469,11 @@ internal class AcceleratorRecords(private val file: File) {
 
     fun end(key: String, state: String, why: String? = null, extra: Map<String, Any?> = emptyMap()) = synchronized(lock) {
         val m = read()
-        m[key] = linkedMapOf<String, Any?>("state" to state, "why" to why).apply { putAll(extra) }
+        val before = m[key] as? Map<*, *>
+        m[key] = linkedMapOf<String, Any?>("state" to state, "why" to why).apply {
+            putAll(extra)
+            if (state != FAILED) putAll(liveFields(before))
+        }
         write(m)
     }
 
@@ -292,7 +487,11 @@ internal class AcceleratorRecords(private val file: File) {
     /** A transient verdict ([SLOWER] or [UNSUPPORTED]) found under SDK [sdk] and OS build [os] at [at] (unix ms). */
     fun hold(key: String, state: String, why: String, sdk: String, os: String, at: Long, extra: Map<String, Any?> = emptyMap()) = synchronized(lock) {
         val m = read()
-        m[key] = linkedMapOf<String, Any?>("state" to state, "why" to why, "sdk" to sdk, "os" to os, "at" to at).apply { putAll(extra) }
+        val before = m[key] as? Map<*, *>
+        m[key] = linkedMapOf<String, Any?>("state" to state, "why" to why, "sdk" to sdk, "os" to os, "at" to at).apply {
+            putAll(extra)
+            putAll(liveFields(before))
+        }
         write(m)
     }
 
@@ -303,6 +502,9 @@ internal class AcceleratorRecords(private val file: File) {
      */
     fun held(key: String, sdk: String, os: String, now: Long, dispatch: String? = null): Boolean = synchronized(lock) {
         val e = read()[key] as? Map<*, *> ?: return false
+        // SDK 4.0.5: a transient demotion of a live attempt's trouble, whatever the SDK or OS
+        val until = (e["backoff_until"] as? Number)?.toLong()
+        if (until != null && now < until) return true
         if (e["state"] == FIRMWARE) return e["os"] == os
         if (e["state"] != SLOWER && e["state"] != UNSUPPORTED) return false
         val at = (e["at"] as? Double)?.toLong() ?: return false
@@ -350,6 +552,13 @@ internal class AcceleratorRecords(private val file: File) {
         const val MAX_UNFINISHED = 2
         /** The Core's detail name of QLC_D_LEASE_NO_ACCEL (21.6). */
         const val LEASE_NO_ACCEL = "lease_no_accel"
+
+        /** SDK 4.0.5: a transient demotion lasts 6 h; misses count
+         *  in 3 takes within 24 h. */
+        const val LIVE_BACKOFF_MS = 6L * 3_600_000L
+        const val LIVE_MISS_WINDOW_MS = 24L * 3_600_000L
+        const val LIVE_MISS_TAKES = 3
+        private val LIVE_FIELDS = listOf("disagreements", "live_misses", "backoff_until")
     }
 }
 
