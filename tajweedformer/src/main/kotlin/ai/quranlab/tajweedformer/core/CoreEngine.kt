@@ -47,6 +47,20 @@ internal class ProtectedBuild(
     companion object {
         /** The Core's storage roots for the build kept in [dir], before its manifest is on the device. */
         fun roots(dir: File): (Core) -> Unit = { c -> c.roots(dir, File(dir, "cdn"), File(dir, "device")) }
+
+        /**
+         * SDK 4.1.0 (iOS and Android): [open] (an open or an install), and when the Core refuses it
+         * because the lease it holds is another build's ([Core.D_LEASE_OTHER_BUILD]: its key id, its model or version,
+         * or its build; another build's lease took the place of this one's), [renew] (this build's own lease asked
+         * again; false: it cannot be used here, or it was asked once already) and [open] once more. Any other refusal,
+         * and a second one, is the call's failure as before.
+         */
+        fun <T> withOwnLease(open: () -> T, renew: () -> Boolean): T = try {
+            open()
+        } catch (x: CoreException) {
+            if (x.status != Core.E_LEASE || x.detail !in Core.D_LEASE_OTHER_BUILD || !renew()) throw x
+            open()
+        }
     }
 
     /** The Core with a valid lease of this build (asked for when there is none). Throws the app's error. */
@@ -69,11 +83,18 @@ internal class ProtectedBuild(
         if (todo.isEmpty()) return
         val c = core()
         roots(c)
+        // SDK 4.1.0: an install the Core refuses for another build's lease asks this build's own
+        // lease again and installs once more, once in the call ([withOwnLease]), as the open does
+        var renewed = false
+        val renew = { if (renewed) false else { renewed = true; renewOn(c) } }
         try {
             for (e in todo) {
                 try {
-                    c.install(manifestBytes, e.localPath)
+                    withOwnLease({ c.install(manifestBytes, e.localPath) }, renew)
                 } catch (x: CoreException) {
+                    // SDK 4.1.0: a model open in the Core (QLC_E_BUSY): not now, never a failure of the build or of its
+                    // download (4.0.5 gave the app engine_failed); the caller installs once no model is open
+                    if (x.status == Core.E_BUSY) throw InstallNotNow(x)
                     // a container the Core refused is not kept: the next call downloads it again
                     if (x.status == Core.E_FILE) cdnFile(e).delete()
                     throw x.toError()
@@ -95,9 +116,15 @@ internal class ProtectedBuild(
         // meanwhile lets go of its Core, and the Core is never destroyed under an open or an open model
         if (!leases.modelBegins(c)) throw CoreException(Core.E_CLOSED, 0, "qlc_model_open").toOpenError()
         var m: CoreModel? = null
+        // SDK 4.1.0: an open the Core refuses for another build's lease (QLC_D_LEASE_BUILD, KEY_ID, MODEL) asks this
+        // build's own lease again and opens once more ([withOwnLease]), once in the open (also across its busy retry);
+        // 4.0.5 failed it, and every later open of the build failed the same way
+        var renewed = false
+        val renew = { if (renewed) false else { renewed = true; renewOn(c) } }
+        val own = { withOwnLease({ c.modelOpen(manifestBytes, context, threads, sampleRate, noPin) { leases.modelEnded(c) } }, renew) }
         try {
             m = try {
-                c.modelOpen(manifestBytes, context, threads, sampleRate, noPin) { leases.modelEnded(c) }
+                own()
             } catch (x: CoreException) {
                 // the Core's one open model is another Client's: one closed while its model opened, which closes that
                 // model as soon as its open returns. Waited for at most OpenWait.MS, then one more open ([OpenWait]):
@@ -115,7 +142,7 @@ internal class ProtectedBuild(
                     !leases.awaitOtherModels(c, OpenWait.boundMs) -> throw OpenWait.sessionOpen()
                 }
                 roots(c)
-                c.modelOpen(manifestBytes, context, threads, sampleRate, noPin) { leases.modelEnded(c) }
+                own()
             }
         } catch (x: CoreException) {
             throw x.toOpenError()
@@ -124,6 +151,26 @@ internal class ProtectedBuild(
         }
         leases.modelOpened(::roots)
         return m!!
+    }
+
+    /** This build's own lease back into [c]: its kept lease with no request, else asked again
+     *  ([LeaseClient.renew]) at most once per build per 30 minutes across opens; false when the lease went into another Core (a new install key) or the bound holds,
+     *  where this call cannot go on (the Core's refusal stands). The app's error when no lease can be had. */
+    private fun renewOn(c: Core): Boolean {
+        // an update's window that lost its lease in the Core (a take or an open ended it) puts nothing back
+        if (UpdateWindows.current(leases.dir)?.build == manifest.build) throw SideStopped()
+        // the lease's bytes only, lease.json kept as it is (an update's trial leaves it the build
+        // in use's until the switch)
+        val back = if (leases.isLocalOnly(manifest.build)) leases.acceptKept(manifest.build, manifestBytes) else leases.putBack(manifest.build, manifestBytes)
+        if (back) {
+            roots(c)
+            return leases.core() === c
+        }
+        if (!leases.reLeaseAllowed(manifest.build)) return false
+        // on the open's path, at most the open's bound (18.4.7.1, 10 s)
+        val n = try { leases.renewWithin(target, ::roots) } catch (f: LeaseFailure) { throw f.error }
+        roots(c)
+        return n === c
     }
 
     fun closed(m: CoreModel) {
@@ -135,6 +182,13 @@ internal class ProtectedBuild(
     fun contextInstalled(context: String): Boolean =
         ModelProfile.cpu(manifest, context).all { installed(it) }
 }
+
+/**
+ * SDK 4.1.0: an install the Core refused because a model is open in it (QLC_E_BUSY: it installs nothing then). Not an
+ * error of the app's: the files stay on the device in their CDN form, and the caller installs them once no model is open
+ * (the take's end, [LeaseClient.awaitNoModels]) or at the next open. Never counted as a failed download.
+ */
+internal class InstallNotNow(cause: Throwable?) : RuntimeException("the Core installs nothing while a model is open", cause)
 
 /**
  * SDK 4.0.3: how an open that meets another Client's model in the Core (a Client closed while its model opened closes
@@ -202,8 +256,16 @@ internal object OpenWait {
 }
 
 /** The recited count's hook into a take's engine calls (on the engine's thread, between pushes). */
-internal fun interface RecitedFeed {
-    fun fed(core: Core, stream: Long)
+internal interface RecitedFeed {
+    /** The take the journal is fed for now (its id), or null: a stream opened in a take names it ([fed], [appended]). */
+    fun take(): Long? = null
+
+    /** The take's units are [stream]'s greedy transcript so far (qlc_recited_feed_stream); [take]: only while that take
+     *  is the one fed (a late feed of an attempt that ended, or of the take before, is none). */
+    fun fed(core: Core, stream: Long, take: Long? = null)
+
+    /** [units] appended to the take's (qlc_recited_feed), with [fed]'s [take] rule. */
+    fun appended(core: Core, units: IntArray, take: Long? = null) {}
 }
 
 /**
@@ -300,9 +362,10 @@ internal class CoreTajweedEngine(
         override val ready: Boolean get() = promoted && prepared != null
         override val loading: Boolean get() = liveLoading
 
-        override fun openAccelerator(heads: Int): RawStream = rawOn(Core.BACKEND_ACCEL, heads, recited = false)
+        // the accelerator's stream feeds the recited journal from a live swap on (LiveRunner calls its fed() only then)
+        override fun openAccelerator(heads: Int): RawStream = rawOn(Core.BACKEND_ACCEL, heads, recited = true, take = build.recited?.take())
 
-        override fun openCpu(heads: Int): RawStream = rawOn(Core.BACKEND_CPU, heads, recited = true)
+        override fun openCpu(heads: Int): RawStream = rawOn(Core.BACKEND_CPU, heads, recited = true, take = build.recited?.take())
 
         override fun failedOver(why: String) {
             promoted = false
@@ -310,11 +373,11 @@ internal class CoreTajweedEngine(
         }
     }
 
-    private fun rawOn(backend: Int, heads: Int, recited: Boolean): RawStream {
+    private fun rawOn(backend: Int, heads: Int, recited: Boolean, take: Long?): RawStream {
         val out = IntArray(2)
         val s = CoreNative.streamCreateOn(m().handle, backend, out)
         if (s == 0L) throw CoreException(out[0], 0, "qlc_stream_create_on")
-        return CoreRaw(s, heads, recited)
+        return CoreRaw(s, heads, recited, take)
     }
 
     /**
@@ -374,7 +437,7 @@ internal class CoreTajweedEngine(
     }
 
     /** A Core stream as [LiveRunner] drives it; [recited]: the take's recited journal is fed from it (CPU streams). */
-    private inner class CoreRaw(private var s: Long, private val heads: Int, private val recited: Boolean) : RawStream {
+    private inner class CoreRaw(private var s: Long, private val heads: Int, private val recited: Boolean, private val take: Long? = null) : RawStream {
         private var seen = 0
 
         init {
@@ -403,7 +466,11 @@ internal class CoreTajweedEngine(
         }
 
         override fun fed() {
-            if (recited && s != 0L) feed(s)
+            if (recited && s != 0L) feed(s, take)
+        }
+
+        override fun feedUnits(units: IntArray) {
+            if (recited && units.isNotEmpty()) append(units, take)
         }
 
         /** The stream's handle, given up (kept for the next take); 0 once closed. */
@@ -565,13 +632,22 @@ internal class CoreTajweedEngine(
         return out
     }
 
-    private fun feed(s: Long) {
+    private fun feed(s: Long, take: Long? = null) {
         val r = build.recited ?: return
         try {
             val c = build.leases.core() ?: return
-            r.fed(c, s)
+            r.fed(c, s, take)
         } catch (_: Exception) {
             // the count never disturbs recognition
+        }
+    }
+
+    private fun append(units: IntArray, take: Long?) {
+        val r = build.recited ?: return
+        try {
+            val c = build.leases.core() ?: return
+            r.appended(c, units, take)
+        } catch (_: Exception) {
         }
     }
 

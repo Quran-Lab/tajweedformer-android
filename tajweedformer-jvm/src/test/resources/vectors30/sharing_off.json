@@ -268,7 +268,7 @@
    "ends": true,
    "then": "on",
    "optional": true,
-   "what": "the process ends while the server is being asked to delete (no answer yet). OPTIONAL: held by an SDK that writes the off to the device before it asks the server and puts the earlier state back when the server did not take the deletion. An SDK that writes the off after the server's answer says so in its report: at its next launch sharing is still on and the queue goes on, which is what a refused deletion leaves",
+   "what": "the process ends while the server is being asked to delete (no answer yet). OPTIONAL: held by an SDK that writes the off to the device before it asks the server and puts the earlier state back when the server did not take the deletion. An SDK that writes the off after the server's answer says so in its report: at its next launch sharing is still on and the queue goes on, which is what a refused deletion leaves. Only the FIRST process's request goes unanswered: an SDK that keeps a deletion mark (SPEC 11.11) asks again at the next start, and the stub answers that retry 202; the case then waits until the mark is gone (the device's part done, a new contributor made) before the learner turns sharing on. While a mark is there the learner's yes is stored and nothing is recorded (SPEC 11.11), which each SDK pins in its own test. An SDK without a mark goes on at once, as before",
    "assert": [
     "off_is_on_disk_first: a new process on the same storage finds sharing off: the change of consent was written before the queue was touched",
     "earlier_consent_never_uploaded: no start, URL, PUT or take-list request is made for any of the recordings that were in the queue at the call, in any later pass of this process or of a new one",

@@ -173,6 +173,9 @@ internal class Recognizer private constructor(
 
     val chunkMs: Int get() = engine.chunkMs
 
+    /** The rate the CPU engine is open for (its resampler's input): the rate a push to it is at. */
+    val engineRate: Int get() = rate
+
     /** The heads delivered per chunk. */
     val heads: Set<HeadId> get() = if (options.allHeads) HeadId.entries.toSet() else options.heads
 
@@ -463,7 +466,7 @@ internal class Recognizer private constructor(
                     // firmware: its dispatch times out): tried again after an SDK or OS update or 30 days, not for good
                     x.detail == qc.D_ACCEL_PROGRAM || x.detail == qc.D_ACCEL_RUNTIME ->
                         hold(ai.quranlab.tajweedformer.core.AcceleratorRecords.UNSUPPORTED, x.message ?: reason)
-                    // the device's side too (Stage B): LiteRT's entry points split over images (another LiteRT build, or a
+                    // the device's side too: LiteRT's entry points split over images (another LiteRT build, or a
                     // hook: risk signal 8 is the Core's), or an OS below the program's floor: tried again after an update
                     x.detail == qc.D_ACCEL_HOOKED || x.detail == qc.D_ACCEL_PLATFORM ->
                         hold(ai.quranlab.tajweedformer.core.AcceleratorRecords.UNSUPPORTED, x.message ?: reason)
@@ -494,7 +497,7 @@ internal class Recognizer private constructor(
                 } catch (x: Exception) {
                     // the golden runs did not complete: the accelerator's stream failed while running (the runtime or
                     // the vendor's dispatch: a program prepared without its dispatch library fails at its first push,
-                    // "qlc_stream_push: engine", a device lab's Pixel 10, 11-18), or the CPU's side failed. That says
+                    // "qlc_stream_push: engine", as on a Pixel 10), or the CPU's side failed. That says
                     // nothing about the build: the CPU engine now, held until an SDK, OS or dispatch library update or
                     // 30 days, never off for good. Only a mismatch below is a verdict on the build.
                     val cause = (x as? java.util.concurrent.ExecutionException)?.cause ?: x
@@ -653,7 +656,7 @@ internal class Recognizer private constructor(
             }
             val t0 = System.nanoTime()
             val cpu = options.engine.open(model, context, options)
-            // Gate C (SDK 4.0.1): the engine holds the Core's one open model; a failure before the Recognizer owns it
+            // SDK 4.0.1: the engine holds the Core's one open model; a failure before the Recognizer owns it
             // closes it, never drops it
             val rec = try {
                 // the vocabulary the open model gives (R4: its build's tokens.txt, from the Core), where the folder's differs

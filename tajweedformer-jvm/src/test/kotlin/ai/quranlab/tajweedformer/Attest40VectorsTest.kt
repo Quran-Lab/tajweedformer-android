@@ -224,7 +224,7 @@ class Attest40VectorsTest : OpenChecked() {
     /**
      * The `chain` bodies appended to errors_40.json (40.6, 40.7): what the SDK makes of each one's chain (through its
      * hops' patterns, the last 8) is one the server accepts, and an accepted one is kept as it is; the stand-in's
-     * check of `error.chain` (qlab-api's) refuses the ones the vectors refuse.
+     * check of `error.chain` (the server's) refuses the ones the vectors refuse.
      */
     @Test
     fun theChainBodiesOfTheErrorVectors() {

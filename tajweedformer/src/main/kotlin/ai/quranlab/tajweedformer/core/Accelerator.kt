@@ -73,7 +73,7 @@ internal class AcceleratorPlan(
 }
 
 /**
- * Whether this device downloads, installs and prepares the build's NPU program for a SoC and context (Stage B, 11-18):
+ * Whether this device downloads, installs and prepares the build's NPU program for a SoC and context:
  * only a program that can be promoted. Nothing is fetched (110 to 167 MB) when:
  * - the build has no complete program for the SoC (or the SoC is not known);
  * - a verdict keeps the build off the accelerator (off for good, or held for this SDK, OS build and dispatch library);
@@ -97,7 +97,7 @@ internal object AcceleratorGate {
     /**
      * [configInForce]: a verified signed config is in force. Without one nothing is fetched (it may deny the
      * accelerator); with one, [denied] (the SoC's `npu:<soc>` against the config's rules: the rule's reason, or null)
-     * is asked first, before the dispatch library is resolved and before a byte is fetched (Stage B, 11-18: Quran Lab
+     * is asked first, before the dispatch library is resolved and before a byte is fetched (Quran Lab
      * keeps the Tensor NPU off for SDK 4.0 by a config rule until a program faster than the CPU exists).
      */
     fun choose(
@@ -130,7 +130,7 @@ internal object AcceleratorGate {
      * prepare of a program that is not installed yet answers QLC_D_ACCEL_FIRMWARE at once on that firmware and
      * QLC_E_STORAGE ("not installed") elsewhere: the 110 to 167 MB are fetched only in the second case. Call it only
      * when none of the program's files is installed (nothing is prepared then, so nothing is replaced); a prepare that
-     * succeeds anyway is released at once. a device lab's Pixel 10 Pro on BD1A.250702.001 fetched 121 MB to learn this.
+     * succeeds anyway is released at once. Without this check a Pixel 10 Pro on BD1A.250702.001 fetched 121 MB to learn it.
      */
     fun firmwareRefused(host: AcceleratorHost, kind: String, dispatchDir: String?): Boolean = try {
         host.prepareAccelerator(kind, dispatchDir)
@@ -194,12 +194,12 @@ internal class GoldenRuns(
 )
 
 /**
- * SDK 4.0's measure stage (Quran Lab's decision, the same in the Apple SDK, f1c15e1): a build that passed
+ * SDK 4.0's measure stage (the same in the Apple SDK): a build that passed
  * the golden test is promoted only when the accelerator is not slower than the CPU engine on the same device, by the
  * median chunk times of the golden test's warm chunks: speedup = CPU median / accelerator median at least
  * [minSpeedup] (an accelerator exactly as fast as the CPU is promoted). Otherwise the CPU engine stays: reason
- * `slower_than_cpu`, the program released, transient ([AcceleratorRecords.SLOWER]). a device lab found the Pixel 10's
- * NPU path matching exactly at a tenth of the CPU's speed (61 ms against 6 ms a chunk, and 200 MB more).
+ * `slower_than_cpu`, the program released, transient ([AcceleratorRecords.SLOWER]). On a Pixel 10 the
+ * NPU path matched exactly at a tenth of the CPU's speed (61 ms against 6 ms a chunk, and 200 MB more).
  */
 internal object AcceleratorSpeed {
     /** A transient verdict is tried again after this, or at once by another SDK version or OS build. */

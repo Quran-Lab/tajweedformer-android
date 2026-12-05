@@ -20,7 +20,7 @@ import java.nio.file.Files
 
 /**
  * SDK 2.0.3, takes in a row share one recording, through the whole client: the observer hooks the recognizer calls,
- * the real capture (libopus), the outbox and [StubQlab] (qlab-api and the upload storage on 127.0.0.1, with the take list route as
+ * the real capture (libopus), the outbox and [StubQlab] (the API and the upload storage on 127.0.0.1, with the take list route as
  * the server checks it). The clients' clock moves only when a test moves it, and the join window's timer never runs
  * (a test asks for the window's check after moving the clock), so nothing here waits for wall time.
  */
@@ -911,7 +911,7 @@ class SharingTakesTest : OpenChecked() {
         assertEquals(takeMaps(0 to 0, 2_500 to 7_000), stub.takes[joined])
         assertEquals(1, settle(c, apart).takes)
 
-        // SDK 4.0 (section 23): 15000, Quran Lab's window, joins a take 12 s later, and the take list the server takes
+        // SDK 4.0 (section 23): 15000, the 4.0 window, joins a take 12 s later, and the take list the server takes
         // (gaps up to 60000) carries the 12000
         stub.flags = stub.flags + ("share_join_ms" to 15_000)
         c.refreshConfig()

@@ -140,14 +140,15 @@ internal object ModelProfile {
  * Sources, in order: `Build.SOC_MANUFACTURER` + `Build.SOC_MODEL` (API 31+), then `ro.soc.model`,
  * then `Build.HARDWARE` / `ro.board.platform` / `ro.hardware`.
  *
- * Verified on real devices (11-07, logged by the NPU benchmark APK as
+ * Verified on real devices (as an NPU benchmark app logs them,
  * `soc=<SOC_MANUFACTURER> <SOC_MODEL> hardware=<HARDWARE>`):
  * - Pixel 8 (shiba): `Google` `Tensor G3`, hardware `shiba`
  * - Pixel 9 (tokay): `Google` `Tensor G4`, hardware `tokay`
  * - Pixel 10 (frankel): `Google` `Tensor G5`, hardware `frankel`
- * - Exynos 2600 reference board: `ro.soc.model` starts with `s5e`; the board is E9965 (`s5e9965`) in the compiler's `--soc_model=E9965`.
+ * - Exynos 2600 reference board: `ro.soc.model` starts with `s5e` (a test script
+ *   waits for it); the board is E9965 (`s5e9965`) in the compiler's `--soc_model=E9965`.
  *
- * - Exynos 2500 board (same farm, 11-08): E9955, `s5e9955` in the compiler's `--soc_model=E9955`; the farm
+ * - Exynos 2500 board: E9955, `s5e9955` in the compiler's `--soc_model=E9955`; the test
  *   script reads `ro.soc.model` the same way as on the 2600 board.
  *
  * Guessed (not seen on a device): the Exynos 2500's `Build.SOC_MODEL` on a retail Galaxy (Z Flip7; taken as

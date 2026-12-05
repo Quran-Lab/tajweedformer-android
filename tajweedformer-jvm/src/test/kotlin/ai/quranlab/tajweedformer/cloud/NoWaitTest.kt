@@ -25,8 +25,8 @@ import java.io.File
  * context's files. Here through the public Client with the REAL Core and the two-context test build, the platform's
  * connection set by the test; every case asserts on the requests the stand-in server received, not only on the outcome.
  *
- * Run first on the 4.0.1 code (4f30872 and, with the test build's whole NPU build, fba85df: CI runs 44941896751 and
- * 44944800011, 4 of 5 failed). `anotherContextDownloadsOnMobileData` PASSED there: Android 4.0.1 never held another
+ * Run first on the 4.0.1 code (with the test build's whole NPU build too), 4 of 5 failed.
+ * `anotherContextDownloadsOnMobileData` PASSED there: Android 4.0.1 never held another
  * context's files (its `ensureContext` went straight to `ModelStore.ensureCpu`). The rest FAILED: with no network the
  * session was `download_failed`, not `needs_connection`; with the data saver on the reference data was never asked for
  * (`saveData()`); the accelerator program was never asked for on mobile data (`connection() != "unmetered"`); and a
@@ -131,6 +131,10 @@ class NoWaitTest : ai.quranlab.tajweedformer.OpenChecked() {
             clients.forEach { it.close() }
             clients.clear()
             File(File(kit.storage, "core"), "lease.json").delete()
+            // SDK 4.1.0: the kept leases too, else the build's kept lease opens it with no request
+            File(File(kit.storage, "core"), "kept").deleteRecursively()
+            // and what this process kept of them in memory
+            ai.quranlab.tajweedformer.core.UpdateWindows.newProcessForTests()
             kit.stub.down = true
             kit.served.down = true
             val e = try {

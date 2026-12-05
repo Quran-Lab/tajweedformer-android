@@ -45,9 +45,13 @@ internal class TwoContextKit : AutoCloseable {
     /** The SDK's network-back callbacks (40.2 item 4) of the clients made here. */
     private val watchers = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
 
+    /** Called at every ask of the connection, on the asking thread (a test holds one there). */
+    @Volatile var atConnection: (() -> Unit)? = null
+
     val network = object : NetworkPolicy {
         override fun connection(): String {
             connectionAsked.incrementAndGet()
+            atConnection?.invoke()
             return connection
         }
 
@@ -124,12 +128,15 @@ internal class TwoContextKit : AutoCloseable {
             val att = (q.json?.get("install_cert") as? String)?.let { ai.quranlab.tajweedformer.core.InstallCert.parse(it)?.att }
             if (un != null && (unattestedRefused || att != "none" || un !in setOf("unsupported", "extension", "no_team", "apple_unavailable", "play_unavailable"))) {
                 StubQlab.Reply.json(400, mapOf("error" to "invalid_body", "message" to "json.unattested"))
-            } else leaseReply?.invoke(n) ?: leaseAnswer(q)
+            } else leaseReply?.invoke(n) ?: leaseFor?.invoke(q.json?.get("build") as? String ?: "") ?: leaseAnswer(q)
         }
     }
 
     /** For the n-th lease request (from 1): an answer in place of the lease (a 503 `lease_unavailable`); null: the lease. */
     @Volatile var leaseReply: ((Int) -> StubQlab.Reply?)? = null
+
+    /** For a lease request of a build: an answer in place of the lease; null: the lease (it may wait first, a slow answer). */
+    @Volatile var leaseFor: ((build: String) -> StubQlab.Reply?)? = null
 
     /** Seconds from a lease's `iat` to its `refresh_after` (0: due at once). */
     @Volatile var refreshAfterS = 43_200L
@@ -139,6 +146,12 @@ internal class TwoContextKit : AutoCloseable {
 
     /** How long before the answer the lease's `iat` is (s). */
     @Volatile var leaseIatAgoS = 60L
+
+    /** The boot clock the Core of the clients made here reads (ms; null: the system's). A test moves it back: a reboot. */
+    @Volatile var bootMs: (() -> Long)? = null
+
+    /** The platform's lifecycle hook of the clients made here (Android: the activity lifecycle); null: none. */
+    @Volatile var lifecycle: ((ai.quranlab.tajweedformer.TajweedClient) -> (() -> Unit))? = null
 
     private fun leaseAnswer(q: StubQlab.Seen): StubQlab.Reply {
         run {
@@ -157,8 +170,12 @@ internal class TwoContextKit : AutoCloseable {
 
     private val api = HostNames.API[0]
     private val cdn = HostNames.MODELS[0]
+    /** SDK 4.1.0: the lease answers name the build's folder as the server does, under `/models` (18.4.1 item
+     *  4: the folder an update downloads from before its lease); off, under the host's root as the other tests have it. */
+    @Volatile var modelsPath = false
+
     /** The folder a lease of [build] names (the served build, or one of [ServedModel.others]). */
-    private fun baseOf(build: String) = "https://$cdn/${ServedModel.REPO}/$build/${ServedModel.FOLDER}/"
+    private fun baseOf(build: String) = "https://$cdn${if (modelsPath) "/models" else ""}/${ServedModel.REPO}/$build/${ServedModel.FOLDER}/"
 
     fun temp(): File = Files.createTempDirectory("tj-twoctx-").toFile().also { dirs += it }
 
@@ -181,7 +198,8 @@ internal class TwoContextKit : AutoCloseable {
         val platform = ClientPlatform(cloud = stub.environment(storage, integrity = play, appVersion = appVersion, appBuild = appBuild), apiUrl = stub.base, endpoints = ep,
             trustedKeys = listOf(stub.publicKey, ProtectedKit.signerPublic), engine = engine, modelRetry = RetryPlan.NONE,
             network = network, soc = soc, downloads = downloads,
-            dispatch = { s -> DispatchLibrary.Resolution(DispatchLibrary.Folder(temp(), "libedgetpu_litert.so", "lib:test:$s", false), null) })
+            dispatch = { s -> DispatchLibrary.Resolution(DispatchLibrary.Folder(temp(), "libedgetpu_litert.so", "lib:test:$s", false), null) },
+            coreClock = bootMs?.let { b -> ({ System.currentTimeMillis() }) to { b() } }, lifecycle = lifecycle)
         return TajweedClient(stub.key, TajweedClientOptions(), platform, autoLaunch = autoLaunch)
     }
 
@@ -189,13 +207,14 @@ internal class TwoContextKit : AutoCloseable {
      * A newer build of the model (the config's next build, an update): the same files under a manifest of another
      * revision, signed with the contract's test signer, served beside the first. Returns its build id.
      */
-    fun newerBuild(): String {
+    fun newerBuild(edit: (MutableMap<String, Any?>, File) -> Unit = { _, _ -> }): String {
         val dir = temp()
         served.root.copyRecursively(dir, overwrite = true)
         val f = File(dir, ModelManifest.FILE_NAME)
         @Suppress("UNCHECKED_CAST")
         val m = LinkedHashMap(ai.quranlab.tajweedformer.Json.parse(f.readText()) as Map<String, Any?>)
         m["revision"] = "v4.1-two-contexts-402-newer"
+        edit(m, dir)
         val text = ModelManifest.parse(ai.quranlab.tajweedformer.Json.write(m).toByteArray()).signedMessage
         m["signature"] = java.util.Base64.getEncoder().encodeToString(ProtectedKit.Ed.sign(ProtectedKit.signerSeed, text))
         f.writeText(ai.quranlab.tajweedformer.Json.write(m))

@@ -130,6 +130,8 @@ class LeaseAttestationRequiredTest : ai.quranlab.tajweedformer.OpenChecked() {
             Thread.sleep(1_000)
             val files = File(kit.storage, "models").walkTopDown().filter { it.isFile }.map { it.path }.toSet()
             assertTrue(files.isNotEmpty())
+            // SDK 4.1.0: a lease due at once is held to its schedule (the floor at least): the SDK's clock moves past it
+            kit.stub.skewMs += ai.quranlab.tajweedformer.core.LeaseClient.FLOOR_MS + 1_000
             val before = asked()
             refuseEveryLease()
             c.tick()
@@ -145,8 +147,11 @@ class LeaseAttestationRequiredTest : ai.quranlab.tajweedformer.OpenChecked() {
             val next = client(appVersion = "3.2")
             next.model().close()
             assertEquals(refused, asked())
-            // its refresh, after 18.4.7.3's wait (at most 30 minutes): asked and refused, still no attest
-            kit.stub.skewMs += 31 * 60_000L
+            // its refresh, after 18.4.7.3's wait (at most 30 minutes): asked and refused, still no attest. SDK 4.1.0: the
+            // SDK's clock moves to the row's own time, not past it (it moved past the floor already, and the judged
+            // attestation's hour since the first attest is not to pass here)
+            val row = (ai.quranlab.tajweedformer.Json.parse(File(kit.storage, "core/lease.json").readText()) as Map<*, *>)["next_try_ms"] as Double
+            kit.stub.skewMs += maxOf(0L, row.toLong() - kit.stub.clock()) + 1_000
             next.tick()
             until { asked() > refused }
             Thread.sleep(500)

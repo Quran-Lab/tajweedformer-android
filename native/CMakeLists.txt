@@ -18,8 +18,11 @@ set_property(GLOBAL PROPERTY JOB_POOLS compile_pool=4 link_pool=2)
 set(CMAKE_JOB_POOL_COMPILE compile_pool)
 set(CMAKE_JOB_POOL_LINK link_pool)
 
-add_library(tajweedformer_jni SHARED core_jni.c)
-target_include_directories(tajweedformer_jni PRIVATE ${CMAKE_CURRENT_LIST_DIR}/core)
+# SDK 4.1.0: the open reader of the reference data (native/reference, the engine's
+# tajweed/src/reference.c and zf_tajweed.h, API version 5, vendored unchanged) and its JNI natives. Inside this library,
+# never the Core's: -fvisibility=hidden and core_jni.map keep every name of it local.
+add_library(tajweedformer_jni SHARED core_jni.c reference_jni.c reference/reference.c)
+target_include_directories(tajweedformer_jni PRIVATE ${CMAKE_CURRENT_LIST_DIR}/core ${CMAKE_CURRENT_LIST_DIR}/reference)
 target_compile_options(tajweedformer_jni PRIVATE -O2 -Wall -Wextra -Werror -fvisibility=hidden)
 if(WIN32)
   # tajweedformer_jni.dll, the name System.loadLibrary("tajweedformer_jni") looks for on Windows

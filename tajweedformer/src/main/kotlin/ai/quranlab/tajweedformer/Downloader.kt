@@ -1909,7 +1909,10 @@ internal class ModelDownloader @JvmOverloads constructor(
  * modification time changed or it has no record. Writes are atomic (temporary file, then rename).
  */
 internal class VerifiedStamps(private val file: File) {
-    private val lock = Any()
+    /** SDK 4.1.0: one lock per stamps file in the process. Every store (and every ModelFolder) makes its own instance for
+     *  the same file: 4.0.5's lock was the instance's, so two downloads of one build (the app's call and the platform's
+     *  work) wrote the same temporary file at once (a sharing violation on Windows, a torn or lost record elsewhere). */
+    private val lock: Any = AtomicFiles.lockFor(file)
 
     fun verified(f: File, size: Long, sha256: String): Boolean {
         if (!f.isFile || f.length() != size) return false

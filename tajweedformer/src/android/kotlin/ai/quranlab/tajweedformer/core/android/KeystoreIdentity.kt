@@ -52,7 +52,7 @@ internal class KeystoreIdentity(private val context: Context, private val dir: F
         Build.VERSION.SDK_INT >= 28 && context.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
     }
 
-    /** alias, rsa, hw, and (from Stage B, for diagnose()'s keyStore) StrongBox: a fourth word `sb`, absent before. */
+    /** alias, rsa, hw, and (for diagnose()'s keyStore) StrongBox: a fourth word `sb`, absent in older files. */
     private fun readCurrent(): Triple<String, Boolean, Boolean>? = try {
         val t = file.readText().trim().split(' ')
         if (t.size >= 3) Triple(t[0], t[1] == "rsa", t[2] == "hw") else null
@@ -291,7 +291,7 @@ internal class KeystoreStateVault(private val dir: File) : StateVault {
 /**
  * The boot's id for the Core's clock (18.4.7): SHA-256 of `Settings.Global.BOOT_COUNT`, read once per process. Without
  * a count, the boot's start to the minute is a guess a wall clock change moves without a reboot, and Core c3 adds the
- * whole uptime at each change (the fault of 11-25): that id is kept across launches while the boot clock goes on
+ * whole uptime at each change: that id is kept across launches while the boot clock goes on
  * (SDK 4.0.5, spec fix 17, [StickyBootId]). A Core of spec fix 17 reads no boot id.
  */
 internal object BootId {

@@ -127,4 +127,7 @@ internal class ClientPlatform(
     /** SDK 4.0.5: battery saver, the battery's level and charging, the thermal status
      *  (Android: PowerManager and BatteryManager); the desktop JVM: none known, nominal. */
     val liveConditions: () -> ai.quranlab.tajweedformer.core.LiveConditions = { ai.quranlab.tajweedformer.core.LiveConditions() },
+    /** SDK 4.1.0: why this app's last process ended, where the platform says: `oom_kill`
+     *  for memory (Android's ApplicationExitInfo), else null (a crash). An update trial's death is reported with it. */
+    val exitReason: () -> String? = { null },
 )

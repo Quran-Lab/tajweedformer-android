@@ -176,6 +176,9 @@ public class TajweedReference
     public val isDownloaded: Boolean
     public suspend fun fetch()
     public fun units(surah: Int, ayah: Int): IntArray
+    public fun words(surah: Int, ayah: Int): List<TajweedReferenceWord>
+    public fun crossAyah(surah: Int, ayah: Int): TajweedReferenceCrossAyah
+    public fun names(): List<String>
 ```
 
 ```kotlin
@@ -257,6 +260,46 @@ public class RecitedOutcome
     public companion object
         public fun correct(): RecitedOutcome
         public fun incorrect(mistakes: Int? = null, rules: List<String> = emptyList()): RecitedOutcome
+```
+
+```kotlin
+public enum class TajweedMaddClass
+public enum class TajweedMaddKind
+public enum class TajweedFormStart
+public enum class TajweedFormEnd
+public enum class TajweedFormMode
+public class TajweedReferenceUnitFlags
+    public val geminate: Boolean,
+    public val qalqalahSite: Boolean,
+    public val qalqalah: Int,
+    public val ghunna: Int,
+    public val tafkheem: Int,
+public class TajweedReferenceMadd
+    public val unit: Int,
+    public val maddClass: TajweedMaddClass,
+    public val kind: TajweedMaddKind,
+    public val allowed: IntArray,
+    public val accepted: IntArray,
+    public val canonical: Int,
+    public val maddLetter: Boolean,
+public class TajweedReferenceForm
+    public val start: TajweedFormStart,
+    public val end: TajweedFormEnd,
+    public val mode: TajweedFormMode,
+    public val crossAyah: Boolean,
+    public val wajh: String?,
+    public val units: IntArray,
+public class TajweedReferenceWord
+    public val index: Int,
+    public val offset: Int,
+    public val units: IntArray,
+    public val flags: List<TajweedReferenceUnitFlags>,
+    public val madd: List<TajweedReferenceMadd>,
+    public val forms: List<TajweedReferenceForm>,
+    public val stoppableAfter: Boolean,
+public class TajweedReferenceCrossAyah
+    public val previous: List<TajweedReferenceForm>,
+    public val next: List<TajweedReferenceForm>,
 ```
 
 ## Android only

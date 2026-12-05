@@ -34,7 +34,7 @@ import java.nio.file.Files
  * The whole desktop flow of SDK 4.0 on the REAL model, through the SDK's own classes and a host build of the Core
  * (scripts/build_host_core.sh): a protected test build of V4 made by the Core's `tools/make_test_build.py` (the
  * contract's test roots; TJ_CORE_TEST_BUILD = its folder), a fake API that attests the software install key and leases
- * the build to it as qlab-api would (the test kit), every container installed by the Core into its device form, the
+ * the build to it as Quran Lab's API would (the test kit), every container installed by the Core into its device form, the
  * model opened (the device forms decrypted from the bridge's file mapping), and then what 4.0 takes up of Core 4a5663c:
  *
  * - the vocabulary from the open model (R4, `qlc_model_token_name`): the 38 names of V4's tokens.txt;

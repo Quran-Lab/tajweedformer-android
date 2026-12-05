@@ -443,7 +443,7 @@ class SharingOffTest(private val name: String, @Suppress("unused") private val r
         private val BOUND_MS = (VECTOR["off_bound_ms"] as Double).toLong()
 
         /** The hang guard of the test's own waits (an encoder, a request, a pass): never a bound of the SDK's (that is
-         *  the vector's [BOUND_MS]), and long enough for a CI runner under load (30 s ran out there, 11-24). */
+         *  the vector's [BOUND_MS]), and long enough for a CI runner under load (30 s ran out there). */
         private const val GUARD_MS = 120_000L
 
         @Suppress("UNCHECKED_CAST")

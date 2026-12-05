@@ -24,7 +24,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Gate C (2026-11-20), SDK 4.0.1: a model that was opened is never dropped. `TajweedClient.model()` opens the model on
+ * SDK 4.0.1: a model that was opened is never dropped. `TajweedClient.model()` opens the model on
  * the IO dispatcher; when the app's coroutine was cancelled while the open ran, the Core's open did not stop for the
  * interrupt and completed, and `withContext` threw the cancel instead of returning the Model: the Model stayed open with
  * no one holding it, and since the Core opens one model at a time, every later `model()` of that Client failed

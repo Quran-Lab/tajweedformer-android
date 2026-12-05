@@ -97,6 +97,10 @@ class LeaseBeside38Test : ai.quranlab.tajweedformer.OpenChecked() {
     /** The lease record goes (as for a lease of another build): no lease in force names the build's folder. */
     private fun noLeaseInForce() {
         assertTrue(leaseFile.delete())
+        // SDK 4.1.0: the kept leases too, else the build's kept lease is in force again with no request
+        File(leaseFile.parentFile, "kept").deleteRecursively()
+        // and what this process kept of them in memory (the next process knows none of them)
+        ai.quranlab.tajweedformer.core.UpdateWindows.newProcessForTests()
     }
 
     private fun waitOwedGone(ms: Long = 120_000) {

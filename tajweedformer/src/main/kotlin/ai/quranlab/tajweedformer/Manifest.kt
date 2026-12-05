@@ -680,8 +680,8 @@ internal class ManifestVerifier @JvmOverloads constructor(
     }
 
     companion object {
-        /** Quran Lab's manifest signing key (the public half of qlab-cdn's and qlab-api's
-         *  MANIFEST_SIGNING_KEY, key id 660a07197c4808da), the same bytes as the Swift SDK's. */
+        /** Quran Lab's manifest signing key (the public half of the key Quran Lab signs its manifests with,
+         *  key id 660a07197c4808da), the same bytes as the Swift SDK's. */
         @JvmField
         val QURAN_LAB_PUBLIC_KEY: ByteArray = bytes(
             0xfc, 0x02, 0xfb, 0xd9, 0x06, 0x60, 0x8e, 0xbc, 0x20, 0x6a, 0x37, 0x1d, 0x8e, 0x61, 0xc1, 0x06,

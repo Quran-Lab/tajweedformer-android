@@ -93,7 +93,7 @@ internal class HttpResponse(val status: Int, val headers: Map<String, String>, v
         null
     }
 
-    /** qlab-api's `{"error","message"}`, or `http_<status>`. A redirect (3xx) is `http_<status>` whatever its body
+    /** The server's `{"error","message"}`, or `http_<status>`. A redirect (3xx) is `http_<status>` whatever its body
      *  says: it is a failed request, never a refusal and never a stop of a model (SPEC 15.4). */
     val error: ApiError get() {
         val o = if (status in 300..399) null else json()
@@ -119,7 +119,7 @@ internal class ConnTiming(val totalMs: Double, val reused: Boolean?, val connect
 internal class BodyCut(val status: Int, cause: IOException) : IOException("the answer's body ended early: ${cause.message}", cause)
 
 /**
- * Contract 28.12 (SDK 4.0.5, 2026-11-28): the hedged connect. To 4.0.4 a host had 5 s to connect (28.3 item 6) and was
+ * Contract 28.12 (SDK 4.0.5): the hedged connect. To 4.0.4 a host had 5 s to connect (28.3 item 6) and was
  * cut then; on networks where a connect takes 5 to 30 s every host was cut in turn and the request failed while the
  * network worked. Now a slow host is never cut: [hedgeMs] after the last start with nothing connected, the next host
  * starts beside it ([HedgePlan]), the request goes out on the first connection only, and the request has [budgetMs].
@@ -297,7 +297,7 @@ internal fun interface HttpTransport {
  * [HttpURLConnection], available on Android and the JVM without a dependency. Never sends an
  * `Origin` header (an `apps` key with one is refused), never follows redirects, never caches.
  *
- * SDK 4.0.5 (plan A2): an answer's body is read whole and its stream closed, and the connection is left to the
+ * SDK 4.0.5: an answer's body is read whole and its stream closed, and the connection is left to the
  * platform's keep-alive pool (`disconnect()` only for a request that failed or was ended): the next request to the host
  * goes on the same connection, without a new DNS, TCP and TLS. To 4.0.4 every API call disconnected, which can close the
  * socket. [pool] false is 4.0.4's way (tests measure the two).
@@ -478,7 +478,7 @@ internal enum class ErrorAction {
     RETRY_NEXT_LAUNCH,
 }
 
-/** An error answer: HTTP status and qlab-api's code. */
+/** An error answer: HTTP status and the server's error code. */
 internal data class ApiError(
     val status: Int,
     val code: String,

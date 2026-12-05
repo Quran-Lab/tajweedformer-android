@@ -55,7 +55,9 @@ class AttestReliableTest : ai.quranlab.tajweedformer.OpenChecked() {
 
     private fun asked() = kit.stub.seen("/v1/model-key").size
     private fun certFile() = File(kit.storage, "core/install_cert.txt")
-    private fun att(): String? = ai.quranlab.tajweedformer.core.InstallCert.parse(certFile().takeIf { it.isFile }?.readText())?.att
+    // a read that meets the SDK's atomic replace of the file on Windows (a sharing violation for that moment) reads nothing
+    private fun att(): String? = ai.quranlab.tajweedformer.core.InstallCert.parse(
+        try { certFile().takeIf { it.isFile }?.readText() } catch (_: java.io.IOException) { null })?.att
 
     private suspend fun refusal(call: suspend () -> Unit): TajweedError {
         try {
@@ -127,6 +129,8 @@ class AttestReliableTest : ai.quranlab.tajweedformer.OpenChecked() {
             kit.refreshAfterS = 0
             val c = client(apiHosts = HostNames.API)
             c.model().close()
+            // SDK 4.1.0: a lease due at once is held to its schedule (the floor at least): the SDK's clock moves past it
+            kit.stub.skewMs += ai.quranlab.tajweedformer.core.LeaseClient.FLOOR_MS + 1_000
             val held = (Json.parse(File(kit.storage, "core/lease.json").readText()) as Map<String, Any?>)["iat"] as Double
             // the Core's clock, anchored at the held lease's iat, moves on; the renewal's lease is newer than the held one
             // and ended a second after it was issued, before it arrived
@@ -226,6 +230,8 @@ class AttestReliableTest : ai.quranlab.tajweedformer.OpenChecked() {
             kit.refreshAfterS = 0
             val c = client()
             c.model().close()
+            // SDK 4.1.0: a lease due at once is held to its schedule (the floor at least): the SDK's clock moves past it
+            kit.stub.skewMs += ai.quranlab.tajweedformer.core.LeaseClient.FLOOR_MS + 1_000
             val asks = asked()
             kit.leaseReply = { _ -> StubQlab.Reply.error(401, "install_cert_invalid") }
             kit.attestOffline = true
@@ -347,7 +353,8 @@ class AttestReliableTest : ai.quranlab.tajweedformer.OpenChecked() {
     }
 
     private fun counter(): Long = File(kit.storage, "core/vault/state.counter").readText().trim().toLong()
-    private fun leaseIat(): Any? = (Json.parse(File(kit.storage, "core/lease.json").readText()) as Map<*, *>)["iat"]
+    /** The record's iat; null while the file is being replaced (a reader on Windows can meet the replace). */
+    private fun leaseIat(): Any? = try { (Json.parse(File(kit.storage, "core/lease.json").readText()) as Map<*, *>)["iat"] } catch (_: java.io.IOException) { null }
 
     /**
      * 40.2 item 10 and the Core's saved state: the Core in force keeps ticking (each tick a save that raises the counter)

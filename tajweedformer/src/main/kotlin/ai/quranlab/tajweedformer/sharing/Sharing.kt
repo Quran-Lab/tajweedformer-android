@@ -583,7 +583,7 @@ internal class Sharing internal constructor(private val cloud: QuranLabCloud) {
                 day, dev.deviceClass, dev.osMajor, rate, route, textSha,
                 modelBuild = e.build, takeSeq = order.takeSeq, gapMsPrev = order.gapMsPrev, flac = flac, deviceModel = dev.model)
         }, e.inputRoute.takeIf { it in ROUTES } ?: env.inputRoute().takeIf { it in ROUTES } ?: "unknown", { active }, consent = count,
-            // SDK 4.0 (SHARING_40.md 19.3): lossless at the capture rate once Quran Lab turned flags.share_flac on
+            // SDK 4.0 (SHARING_40.md 19.3): lossless at the capture rate once Quran Lab's signed config turns flags.share_flac on
             flac = { cloud.currentConfig?.flags?.shareFlac == true })
     }
 

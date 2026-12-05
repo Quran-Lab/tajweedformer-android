@@ -3,7 +3,7 @@ package ai.quranlab.tajweedformer.core
 import java.io.File
 
 /**
- * SDK 4.0.5 (spec fix 17, 11-25): a boot id that is a guess stays the one the last launch handed the Core while the boot
+ * SDK 4.0.5 (spec fix 17): a boot id that is a guess stays the one the last launch handed the Core while the boot
  * clock has not gone back since.
  *
  * Core c3 takes a changed boot id for a reboot and adds the whole uptime to its clock: a held lease expires and fresh

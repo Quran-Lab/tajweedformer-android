@@ -18,7 +18,7 @@ import java.io.File
 import java.nio.file.Files
 
 /**
- * Stage B, the Flutter port's gaps in the Android API (11-18), on the JVM against a stand-in for Quran Lab's server:
+ * What a Flutter plugin needs of the Android API, on the JVM against a stand-in for Quran Lab's server:
  * - a process that WorkManager started holds the Client before the app makes one: the app's `TajweedClient(...)` is
  *   `client_exists`, and `TajweedClient.current` is that Client (one Client per process, never a second);
  * - a Client made while the app is already in the foreground (Android: after the first activity started, as a Flutter

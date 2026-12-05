@@ -1,7 +1,7 @@
 {
- "section": "PROTECTED_MODEL.md 18.4.7",
+ "section": "PROTECTED_MODEL.md 18.4.7 (spec fix 17)",
  "note": "Test keys only, made by protected40.py from fixed labels (stream(label, n): SHA-256 of the label and a 32-bit little-endian counter, concatenated). No SDK trusts them.",
- "rule": "anchor of a lease = iat on a first lease, else max(floor now, iat); refused as expired when anchor >= exp; a lease sets floor = now = anchor, offset = anchor - wall. floor now = floor + (boot - last_boot) on the same boot, floor + boot on another. now = last_now + (boot - last_boot) on the same boot (the wall clock is not read); on another boot max(last_now + boot, wall + offset); never below the floor. floor, now, boot and boot_id are stored at each use; valid while now < exp",
+ "rule": "now = anchor + max(e_sdk, e_os - 60); at each reading the SDK's boot clock (boot) and the Core's own OS counter (os, -1 none) each add v - last when v >= last, else v (a reboot: the new boot's own count); wall and boot_id are an SDK's inputs and are not read. A lease is held to iat when not anchored, else max(now, iat); refused as expired when that is at or past exp; a newer iat moves the anchor to it. A signed time (time) sets the anchor to t when fresh (it answers the Core's own ask), else only when t > now. valid while now < exp. `now` after a time step is the Core's time right after it. refresh_due (qlc_tick) while not anchored, at or past refresh_after (here exp) or exp, or after a reboot seen since the last lease or anchor; a lease clears the reboots",
  "sequences": [
   {
    "name": "normal: valid within 7 days, expired after",
@@ -14,6 +14,7 @@
      "wall": 1790000050,
      "boot": 1000,
      "boot_id": "b1",
+     "os": -1,
      "accepted": true,
      "anchor": 1790000000
     },
@@ -21,21 +22,23 @@
      "check": {
       "wall": 1790003650,
       "boot": 4600,
-      "boot_id": "b1"
+      "boot_id": "b1",
+      "os": -1
      },
      "now": 1790003600,
-     "floor": 1790003600,
-     "valid": true
+     "valid": true,
+     "refresh_due": false
     },
     {
      "check": {
       "wall": 1790604850,
       "boot": 605800,
-      "boot_id": "b1"
+      "boot_id": "b1",
+      "os": -1
      },
      "now": 1790604800,
-     "floor": 1790604800,
-     "valid": false
+     "valid": false,
+     "refresh_due": true
     }
    ]
   },
@@ -50,6 +53,7 @@
      "wall": 1790000000,
      "boot": 1000,
      "boot_id": "b1",
+     "os": -1,
      "accepted": true,
      "anchor": 1790000000
     },
@@ -57,16 +61,17 @@
      "check": {
       "wall": 1787408000,
       "boot": 692200,
-      "boot_id": "b1"
+      "boot_id": "b1",
+      "os": -1
      },
      "now": 1790691200,
-     "floor": 1790691200,
-     "valid": false
+     "valid": false,
+     "refresh_due": true
     }
    ]
   },
   {
-   "name": "clock moved back and a reboot: at least the new boot's time has passed",
+   "name": "clock moved back and a reboot: the new boot's own time is counted",
    "steps": [
     {
      "lease": {
@@ -74,8 +79,9 @@
       "exp": 1790604800
      },
      "wall": 1790000000,
-     "boot": 1000,
+     "boot": 432000,
      "boot_id": "b1",
+     "os": -1,
      "accepted": true,
      "anchor": 1790000000
     },
@@ -83,21 +89,23 @@
      "check": {
       "wall": 1787408000,
       "boot": 259200,
-      "boot_id": "b2"
+      "boot_id": "b2",
+      "os": -1
      },
      "now": 1790259200,
-     "floor": 1790259200,
-     "valid": true
+     "valid": true,
+     "refresh_due": true
     },
     {
      "check": {
       "wall": 1787408000,
-      "boot": 691200,
-      "boot_id": "b2"
+      "boot": 604800,
+      "boot_id": "b2",
+      "os": -1
      },
-     "now": 1790691200,
-     "floor": 1790691200,
-     "valid": false
+     "now": 1790604800,
+     "valid": false,
+     "refresh_due": true
     }
    ]
   },
@@ -112,6 +120,7 @@
      "wall": 1790000000,
      "boot": 1000,
      "boot_id": "b1",
+     "os": -1,
      "accepted": true,
      "anchor": 1790000000
     },
@@ -119,36 +128,39 @@
      "check": {
       "wall": 1792592000,
       "boot": 1100,
-      "boot_id": "b1"
+      "boot_id": "b1",
+      "os": -1
      },
      "now": 1790000100,
-     "floor": 1790000100,
-     "valid": true
+     "valid": true,
+     "refresh_due": false
     },
     {
      "check": {
       "wall": 1792592000,
       "boot": 605799,
-      "boot_id": "b1"
+      "boot_id": "b1",
+      "os": -1
      },
      "now": 1790604799,
-     "floor": 1790604799,
-     "valid": true
+     "valid": true,
+     "refresh_due": false
     },
     {
      "check": {
       "wall": 1792592000,
       "boot": 605800,
-      "boot_id": "b1"
+      "boot_id": "b1",
+      "os": -1
      },
      "now": 1790604800,
-     "floor": 1790604800,
-     "valid": false
+     "valid": false,
+     "refresh_due": true
     }
    ]
   },
   {
-   "name": "clock moved forward and a reboot: the lease ends early; the next lease repairs it",
+   "name": "clock moved forward and a reboot: the wall clock is still not read, the lease runs on",
    "steps": [
     {
      "lease": {
@@ -158,6 +170,7 @@
      "wall": 1790000000,
      "boot": 1000,
      "boot_id": "b1",
+     "os": -1,
      "accepted": true,
      "anchor": 1790000000
     },
@@ -165,32 +178,34 @@
      "check": {
       "wall": 1792592000,
       "boot": 200,
-      "boot_id": "b2"
+      "boot_id": "b2",
+      "os": -1
      },
-     "now": 1792592000,
-     "floor": 1790000200,
-     "valid": false
-    },
-    {
-     "lease": {
-      "iat": 1790000400,
-      "exp": 1790605200
-     },
-     "wall": 1792592200,
-     "boot": 400,
-     "boot_id": "b2",
-     "accepted": true,
-     "anchor": 1790000400
+     "now": 1790000200,
+     "valid": true,
+     "refresh_due": true
     },
     {
      "check": {
-      "wall": 1792595600,
-      "boot": 3800,
-      "boot_id": "b2"
+      "wall": 1792592000,
+      "boot": 604799,
+      "boot_id": "b2",
+      "os": -1
      },
-     "now": 1790003800,
-     "floor": 1790003800,
-     "valid": true
+     "now": 1790604799,
+     "valid": true,
+     "refresh_due": true
+    },
+    {
+     "check": {
+      "wall": 1792592000,
+      "boot": 604800,
+      "boot_id": "b2",
+      "os": -1
+     },
+     "now": 1790604800,
+     "valid": false,
+     "refresh_due": true
     }
    ]
   },
@@ -205,6 +220,7 @@
      "wall": 1758464000,
      "boot": 500,
      "boot_id": "b1",
+     "os": -1,
      "accepted": true,
      "anchor": 1790000000
     },
@@ -212,11 +228,12 @@
      "check": {
       "wall": 1758636800,
       "boot": 173300,
-      "boot_id": "b1"
+      "boot_id": "b1",
+      "os": -1
      },
      "now": 1790172800,
-     "floor": 1790172800,
-     "valid": true
+     "valid": true,
+     "refresh_due": false
     },
     {
      "lease": {
@@ -226,6 +243,7 @@
      "wall": 1758636810,
      "boot": 173310,
      "boot_id": "b1",
+     "os": -1,
      "accepted": true,
      "anchor": 1790432000
     },
@@ -233,36 +251,39 @@
      "check": {
       "wall": 1758636820,
       "boot": 173320,
-      "boot_id": "b1"
+      "boot_id": "b1",
+      "os": -1
      },
      "now": 1790432010,
-     "floor": 1790432010,
-     "valid": true
+     "valid": true,
+     "refresh_due": false
     },
     {
      "check": {
       "wall": 1759241600,
       "boot": 778109,
-      "boot_id": "b1"
+      "boot_id": "b1",
+      "os": -1
      },
      "now": 1791036799,
-     "floor": 1791036799,
-     "valid": true
+     "valid": true,
+     "refresh_due": false
     },
     {
      "check": {
       "wall": 1759241600,
       "boot": 778110,
-      "boot_id": "b1"
+      "boot_id": "b1",
+      "os": -1
      },
      "now": 1791036800,
-     "floor": 1791036800,
-     "valid": false
+     "valid": false,
+     "refresh_due": true
     }
    ]
   },
   {
-   "name": "a wrong year on the device: the offset corrects it after a reboot",
+   "name": "a reboot: only the new boot's own time counts, never the time off, whatever the wall clock says",
    "steps": [
     {
      "lease": {
@@ -270,8 +291,9 @@
       "exp": 1790604800
      },
      "wall": 1758464000,
-     "boot": 500,
+     "boot": 432000,
      "boot_id": "b1",
+     "os": -1,
      "accepted": true,
      "anchor": 1790000000
     },
@@ -279,21 +301,34 @@
      "check": {
       "wall": 1758723200,
       "boot": 100,
-      "boot_id": "b2"
+      "boot_id": "b2",
+      "os": -1
      },
-     "now": 1790259200,
-     "floor": 1790000100,
-     "valid": true
+     "now": 1790000100,
+     "valid": true,
+     "refresh_due": true
     },
     {
      "check": {
       "wall": 1758723200,
-      "boot": 345700,
-      "boot_id": "b2"
+      "boot": 518500,
+      "boot_id": "b2",
+      "os": -1
      },
-     "now": 1790604800,
-     "floor": 1790345700,
-     "valid": false
+     "now": 1790518500,
+     "valid": true,
+     "refresh_due": true
+    },
+    {
+     "check": {
+      "wall": 1758723200,
+      "boot": 604900,
+      "boot_id": "b2",
+      "os": -1
+     },
+     "now": 1790604900,
+     "valid": false,
+     "refresh_due": true
     }
    ]
   },
@@ -306,8 +341,9 @@
       "exp": 1790604800
      },
      "wall": 1821536000,
-     "boot": 500,
+     "boot": 432000,
      "boot_id": "b1",
+     "os": -1,
      "accepted": true,
      "anchor": 1790000000
     },
@@ -315,21 +351,23 @@
      "check": {
       "wall": 1821622400,
       "boot": 100,
-      "boot_id": "b2"
+      "boot_id": "b2",
+      "os": -1
      },
-     "now": 1790086400,
-     "floor": 1790000100,
-     "valid": true
+     "now": 1790000100,
+     "valid": true,
+     "refresh_due": true
     },
     {
      "check": {
       "wall": 1821622400,
       "boot": 518500,
-      "boot_id": "b2"
+      "boot_id": "b2",
+      "os": -1
      },
-     "now": 1790604800,
-     "floor": 1790518500,
-     "valid": false
+     "now": 1790518500,
+     "valid": true,
+     "refresh_due": true
     }
    ]
   },
@@ -344,6 +382,7 @@
      "wall": 1790000000,
      "boot": 1000,
      "boot_id": "b1",
+     "os": -1,
      "accepted": true,
      "anchor": 1790000000
     },
@@ -351,11 +390,12 @@
      "check": {
       "wall": 1790000000,
       "boot": 519400,
-      "boot_id": "b1"
+      "boot_id": "b1",
+      "os": -1
      },
      "now": 1790518400,
-     "floor": 1790518400,
-     "valid": true
+     "valid": true,
+     "refresh_due": false
     },
     {
      "lease": {
@@ -365,6 +405,7 @@
      "wall": 1790000000,
      "boot": 519410,
      "boot_id": "b1",
+     "os": -1,
      "accepted": true,
      "anchor": 1790518410
     },
@@ -372,11 +413,12 @@
      "check": {
       "wall": 1790000000,
       "boot": 605800,
-      "boot_id": "b1"
+      "boot_id": "b1",
+      "os": -1
      },
      "now": 1790604800,
-     "floor": 1790604800,
-     "valid": false
+     "valid": false,
+     "refresh_due": true
     },
     {
      "lease": {
@@ -386,6 +428,7 @@
      "wall": 1790000000,
      "boot": 605805,
      "boot_id": "b1",
+     "os": -1,
      "accepted": false,
      "anchor": null
     },
@@ -393,11 +436,12 @@
      "check": {
       "wall": 1790000000,
       "boot": 605806,
-      "boot_id": "b1"
+      "boot_id": "b1",
+      "os": -1
      },
      "now": 1790604806,
-     "floor": 1790604806,
-     "valid": false
+     "valid": false,
+     "refresh_due": true
     }
    ]
   },
@@ -408,11 +452,538 @@
      "check": {
       "wall": 1790000000,
       "boot": 100,
-      "boot_id": "b1"
+      "boot_id": "b1",
+      "os": -1
      },
      "now": null,
-     "floor": null,
-     "valid": false
+     "valid": false,
+     "refresh_due": true
+    }
+   ]
+  },
+  {
+   "name": "iOS 18: the boot id changes without a reboot (kern.boottime moved) while the boot clock goes on: nothing changes",
+   "steps": [
+    {
+     "lease": {
+      "iat": 1790000000,
+      "exp": 1790604800
+     },
+     "wall": 1790000000,
+     "boot": 864000,
+     "boot_id": "boottime 1000",
+     "os": -1,
+     "accepted": true,
+     "anchor": 1790000000
+    },
+    {
+     "check": {
+      "wall": 1790007200,
+      "boot": 871200,
+      "boot_id": "boottime 1001",
+      "os": -1
+     },
+     "now": 1790007200,
+     "valid": true,
+     "refresh_due": false
+    },
+    {
+     "lease": {
+      "iat": 1790007260,
+      "exp": 1790612060
+     },
+     "wall": 1790007260,
+     "boot": 871260,
+     "boot_id": "boottime 1001",
+     "os": -1,
+     "accepted": true,
+     "anchor": 1790007260
+    },
+    {
+     "check": {
+      "wall": 1790086400,
+      "boot": 950400,
+      "boot_id": "boottime 1002",
+      "os": -1
+     },
+     "now": 1790086400,
+     "valid": true,
+     "refresh_due": false
+    },
+    {
+     "check": {
+      "wall": 1790612060,
+      "boot": 1476060,
+      "boot_id": "boottime 1003",
+      "os": -1
+     },
+     "now": 1790612060,
+     "valid": false,
+     "refresh_due": true
+    }
+   ]
+  },
+  {
+   "name": "a reboot not seen (the new boot's clock already past the last reading at the first use after it): the old boot's count is lost, never more",
+   "steps": [
+    {
+     "lease": {
+      "iat": 1790000000,
+      "exp": 1790604800
+     },
+     "wall": 1790000000,
+     "boot": 3600,
+     "boot_id": "b1",
+     "os": -1,
+     "accepted": true,
+     "anchor": 1790000000
+    },
+    {
+     "check": {
+      "wall": 1790172800,
+      "boot": 10800,
+      "boot_id": "b2",
+      "os": -1
+     },
+     "now": 1790007200,
+     "valid": true,
+     "refresh_due": false
+    },
+    {
+     "check": {
+      "wall": 1790691200,
+      "boot": 608399,
+      "boot_id": "b2",
+      "os": -1
+     },
+     "now": 1790604799,
+     "valid": true,
+     "refresh_due": false
+    },
+    {
+     "check": {
+      "wall": 1790691200,
+      "boot": 608400,
+      "boot_id": "b2",
+      "os": -1
+     },
+     "now": 1790604800,
+     "valid": false,
+     "refresh_due": true
+    }
+   ]
+  },
+  {
+   "name": "the SDK's boot clock stops (a changed wrapper): the Core's own counter counts past its 60 s",
+   "steps": [
+    {
+     "lease": {
+      "iat": 1790000000,
+      "exp": 1790604800
+     },
+     "wall": 1790000000,
+     "boot": 1000,
+     "boot_id": "b1",
+     "os": 50000,
+     "accepted": true,
+     "anchor": 1790000000
+    },
+    {
+     "check": {
+      "wall": 1790000000,
+      "boot": 1000,
+      "boot_id": "b1",
+      "os": 654859
+     },
+     "now": 1790604799,
+     "valid": true,
+     "refresh_due": false
+    },
+    {
+     "check": {
+      "wall": 1790000000,
+      "boot": 1000,
+      "boot_id": "b1",
+      "os": 654860
+     },
+     "now": 1790604800,
+     "valid": false,
+     "refresh_due": true
+    }
+   ]
+  },
+  {
+   "name": "the SDK's boot clock goes back without a reboot (a faked reboot): the larger counter counts",
+   "steps": [
+    {
+     "lease": {
+      "iat": 1790000000,
+      "exp": 1790604800
+     },
+     "wall": 1790000000,
+     "boot": 777600,
+     "boot_id": "b1",
+     "os": 777600,
+     "accepted": true,
+     "anchor": 1790000000
+    },
+    {
+     "check": {
+      "wall": 1790000000,
+      "boot": 60,
+      "boot_id": "b1",
+      "os": 1036800
+     },
+     "now": 1790259140,
+     "valid": true,
+     "refresh_due": true
+    },
+    {
+     "check": {
+      "wall": 1790000000,
+      "boot": 120,
+      "boot_id": "b1",
+      "os": 1382460
+     },
+     "now": 1790604800,
+     "valid": false,
+     "refresh_due": true
+    }
+   ]
+  },
+  {
+   "name": "a real reboot seen by both counters: the new boot's own time, once",
+   "steps": [
+    {
+     "lease": {
+      "iat": 1790000000,
+      "exp": 1790604800
+     },
+     "wall": 1790000000,
+     "boot": 777600,
+     "boot_id": "b1",
+     "os": 777600,
+     "accepted": true,
+     "anchor": 1790000000
+    },
+    {
+     "check": {
+      "wall": 1790172800,
+      "boot": 3600,
+      "boot_id": "b2",
+      "os": 3600
+     },
+     "now": 1790003600,
+     "valid": true,
+     "refresh_due": true
+    },
+    {
+     "check": {
+      "wall": 1790691200,
+      "boot": 604799,
+      "boot_id": "b2",
+      "os": 604799
+     },
+     "now": 1790604799,
+     "valid": true,
+     "refresh_due": true
+    },
+    {
+     "check": {
+      "wall": 1790691200,
+      "boot": 604800,
+      "boot_id": "b2",
+      "os": 604800
+     },
+     "now": 1790604800,
+     "valid": false,
+     "refresh_due": true
+    }
+   ]
+  },
+  {
+   "name": "a reboot makes the refresh due at once (the time off is lost); the next lease clears it, an older iat too, so a device that reboots every day still asks every day",
+   "steps": [
+    {
+     "lease": {
+      "iat": 1790000000,
+      "exp": 1790604800
+     },
+     "wall": 1790000000,
+     "boot": 777600,
+     "boot_id": "b1",
+     "os": -1,
+     "accepted": true,
+     "anchor": 1790000000
+    },
+    {
+     "check": {
+      "wall": 1790003600,
+      "boot": 781200,
+      "boot_id": "b1",
+      "os": -1
+     },
+     "now": 1790003600,
+     "valid": true,
+     "refresh_due": false
+    },
+    {
+     "check": {
+      "wall": 1790172800,
+      "boot": 600,
+      "boot_id": "b2",
+      "os": -1
+     },
+     "now": 1790004200,
+     "valid": true,
+     "refresh_due": true
+    },
+    {
+     "lease": {
+      "iat": 1789999940,
+      "exp": 1790604740
+     },
+     "wall": 1789999940,
+     "boot": 700,
+     "boot_id": "b2",
+     "os": -1,
+     "accepted": true,
+     "anchor": 1790004300
+    },
+    {
+     "check": {
+      "wall": 1790173000,
+      "boot": 800,
+      "boot_id": "b2",
+      "os": -1
+     },
+     "now": 1790004400,
+     "valid": true,
+     "refresh_due": false
+    }
+   ]
+  },
+  {
+   "name": "a clock ahead (a server time once ahead) is set back by a signed time to the Core's own ask; a fresh lease is then accepted",
+   "steps": [
+    {
+     "lease": {
+      "iat": 1790000000,
+      "exp": 1790604800
+     },
+     "wall": 1790000000,
+     "boot": 1000,
+     "boot_id": "b1",
+     "os": -1,
+     "accepted": true,
+     "anchor": 1790000000
+    },
+    {
+     "time": {
+      "t": 1791728000,
+      "fresh": false
+     },
+     "boot": 1100,
+     "os": -1,
+     "moved": true,
+     "now": 1791728000
+    },
+    {
+     "check": {
+      "wall": 1790000000,
+      "boot": 1200,
+      "boot_id": "b1",
+      "os": -1
+     },
+     "now": 1791728100,
+     "valid": false,
+     "refresh_due": true
+    },
+    {
+     "lease": {
+      "iat": 1790003600,
+      "exp": 1790608400
+     },
+     "wall": 1790003600,
+     "boot": 1300,
+     "boot_id": "b1",
+     "os": -1,
+     "accepted": false,
+     "anchor": null
+    },
+    {
+     "time": {
+      "t": 1790003600,
+      "fresh": true
+     },
+     "boot": 1300,
+     "os": -1,
+     "moved": true,
+     "now": 1790003600
+    },
+    {
+     "lease": {
+      "iat": 1790003600,
+      "exp": 1790608400
+     },
+     "wall": 1790003600,
+     "boot": 1310,
+     "boot_id": "b1",
+     "os": -1,
+     "accepted": true,
+     "anchor": 1790003610
+    },
+    {
+     "check": {
+      "wall": 1790003600,
+      "boot": 1400,
+      "boot_id": "b1",
+      "os": -1
+     },
+     "now": 1790003700,
+     "valid": true,
+     "refresh_due": false
+    }
+   ]
+  },
+  {
+   "name": "a signed time that answers another ask (or comes late) moves the clock forward only, never back",
+   "steps": [
+    {
+     "lease": {
+      "iat": 1790000000,
+      "exp": 1790604800
+     },
+     "wall": 1790000000,
+     "boot": 1000,
+     "boot_id": "b1",
+     "os": -1,
+     "accepted": true,
+     "anchor": 1790000000
+    },
+    {
+     "time": {
+      "t": 1789568000,
+      "fresh": false
+     },
+     "boot": 2000,
+     "os": -1,
+     "moved": false,
+     "now": 1790001000
+    },
+    {
+     "check": {
+      "wall": 1790000000,
+      "boot": 2000,
+      "boot_id": "b1",
+      "os": -1
+     },
+     "now": 1790001000,
+     "valid": true,
+     "refresh_due": false
+    },
+    {
+     "time": {
+      "t": 1790259200,
+      "fresh": false
+     },
+     "boot": 2100,
+     "os": -1,
+     "moved": true,
+     "now": 1790259200
+    },
+    {
+     "check": {
+      "wall": 1790000000,
+      "boot": 2200,
+      "boot_id": "b1",
+      "os": -1
+     },
+     "now": 1790259300,
+     "valid": true,
+     "refresh_due": false
+    },
+    {
+     "check": {
+      "wall": 1790000000,
+      "boot": 347699,
+      "boot_id": "b1",
+      "os": -1
+     },
+     "now": 1790604799,
+     "valid": true,
+     "refresh_due": false
+    },
+    {
+     "check": {
+      "wall": 1790000000,
+      "boot": 347700,
+      "boot_id": "b1",
+      "os": -1
+     },
+     "now": 1790604800,
+     "valid": false,
+     "refresh_due": true
+    }
+   ]
+  },
+  {
+   "name": "a signed time before any lease anchors the clock; the first lease is then held to max(now, iat)",
+   "steps": [
+    {
+     "time": {
+      "t": 1790000000,
+      "fresh": true
+     },
+     "boot": 500,
+     "os": -1,
+     "moved": true,
+     "now": 1790000000
+    },
+    {
+     "lease": {
+      "iat": 1789996400,
+      "exp": 1790601200
+     },
+     "wall": 1790000000,
+     "boot": 600,
+     "boot_id": "b1",
+     "os": -1,
+     "accepted": true,
+     "anchor": 1790000100
+    },
+    {
+     "check": {
+      "wall": 1790000000,
+      "boot": 700,
+      "boot_id": "b1",
+      "os": -1
+     },
+     "now": 1790000200,
+     "valid": true,
+     "refresh_due": false
+    },
+    {
+     "check": {
+      "wall": 1790000000,
+      "boot": 601699,
+      "boot_id": "b1",
+      "os": -1
+     },
+     "now": 1790601199,
+     "valid": true,
+     "refresh_due": false
+    },
+    {
+     "check": {
+      "wall": 1790000000,
+      "boot": 601700,
+      "boot_id": "b1",
+      "os": -1
+     },
+     "now": 1790601200,
+     "valid": false,
+     "refresh_due": true
     }
    ]
   }

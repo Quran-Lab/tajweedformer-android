@@ -91,6 +91,35 @@ class SharedCoreOpenSlotTest : ai.quranlab.tajweedformer.OpenChecked() {
         assertTrue("the take has frames", (h["log_probs"]?.frames ?: 0) > 0)
     }
 
+    /**
+     * SDK 4.1.0 (install while open = not now): the Core installs no file its open model reads (QLC_E_BUSY). That is
+     * [ai.quranlab.tajweedformer.core.InstallNotNow], never the app's `engine_failed` (4.0.5): the file stays in its CDN
+     * form, and the same install goes through once the model is closed.
+     */
+    @Test
+    fun anInstallBesideItsOpenModelIsNotNowAndGoesThroughOnceItCloses() = runBlocking<Unit> {
+        withTimeout(600_000) {
+            val a = client()
+            val m = a.model().also { models += it }
+            val b = m.folder.protected!!
+            // a file of the build that every context reads, its device form gone and its CDN form back
+            val e = b.manifest.files.first { it.encoding == ModelManifest.Encoding.QLE1 && it.context == "*" && b.installed(it) }
+            val cdn = File(Files.createTempDirectory("tj-notnow-").toFile(), "cdn.qle")
+            File(kit!!.served.root, e.path).copyTo(cdn)
+            assertTrue(File(b.deviceDir, e.localPath).delete())
+            try {
+                b.install(listOf(e), { true }, { cdn })
+                fail("installed under its open model")
+            } catch (_: ai.quranlab.tajweedformer.core.InstallNotNow) {
+            }
+            assertTrue("the CDN form is kept for the install", cdn.isFile)
+            m.close()
+            b.install(listOf(e), { true }, { cdn })
+            assertTrue(b.installed(e))
+            cdn.parentFile.deleteRecursively()
+        }
+    }
+
     /** The control: with a model open in the Core, a second open of the same Core is refused (`engine_failed`, error_code `busy`). */
     @Test
     fun aSecondOpenOnTheSameCoreIsBusy() = runBlocking<Unit> {
@@ -189,6 +218,10 @@ class SharedCoreOpenSlotTest : ai.quranlab.tajweedformer.OpenChecked() {
             // a later launch: the build on the device and installed, the lease record gone (the next model() asks)
             client().let { p -> p.prefetch(); p.close() }
             assertTrue(File(File(k.storage, "core"), "lease.json").delete())
+            // SDK 4.1.0: the kept leases too, else the build's kept lease opens it with no request
+            File(File(k.storage, "core"), "kept").deleteRecursively()
+            // and what this process kept of them in memory
+            ai.quranlab.tajweedformer.core.UpdateWindows.newProcessForTests()
             val hold = AtomicBoolean(true)
             val arrived = CountDownLatch(1)
             val release = CountDownLatch(1)
@@ -298,6 +331,8 @@ class SharedCoreOpenSlotTest : ai.quranlab.tajweedformer.OpenChecked() {
             try {
                 assertTrue("A's open reached the Core", withContext(Dispatchers.IO) { held.opened.await(120, TimeUnit.SECONDS) })
                 val coreA = a.leases!!.core()!!
+                // SDK 4.1.0: a lease due at once is held to its schedule (the floor at least): the SDK's clock moves past it
+                k.stub.skewMs += ai.quranlab.tajweedformer.core.LeaseClient.FLOOR_MS + 1_000
                 // the refresh that is due (refresh_after has passed): its request is held at the server
                 stubHold.set(true)
                 a.foreground()

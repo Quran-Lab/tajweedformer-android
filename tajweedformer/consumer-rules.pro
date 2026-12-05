@@ -1,6 +1,8 @@
 # The JNI bridge to the Quran Lab Core registers the natives of CoreNative by name, and calls back into CoreHost (and
 # the subclasses the SDK makes) by name and signature.
 -keep class ai.quranlab.tajweedformer.core.CoreNative { native <methods>; }
+# SDK 4.1.0: the reference data's open reader registers the natives of ReferenceNative by name.
+-keep class ai.quranlab.tajweedformer.ReferenceNative { native <methods>; }
 -keep class ai.quranlab.tajweedformer.core.CoreHost { *; }
 -keep class * extends ai.quranlab.tajweedformer.core.CoreHost { *; }
 # The self-test clip is read as a Java resource.

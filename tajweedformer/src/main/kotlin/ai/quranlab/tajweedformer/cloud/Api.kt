@@ -20,7 +20,7 @@ internal sealed class Credential {
 }
 
 /**
- * The routes of qlab-api an SDK calls (PLATFORM_CLIENT.md), one method each, with exactly the
+ * The routes of Quran Lab's API an SDK calls (PLATFORM_CLIENT.md), one method each, with exactly the
  * fields of each closed schema (an unknown field is a 400). Blocking; call off the main thread.
  * Every method returns the response or throws [CloudException].
  */
