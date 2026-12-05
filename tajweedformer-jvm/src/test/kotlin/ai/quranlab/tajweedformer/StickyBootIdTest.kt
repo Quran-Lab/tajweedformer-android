@@ -10,7 +10,7 @@ import java.io.File
 import java.nio.file.Files
 
 /**
- * SDK 4.0.5 (spec fix 17, 11-25): a boot id that is a guess (the boot's start to the minute, which a wall clock change
+ * SDK 4.0.5 (spec fix 17): a boot id that is a guess (the boot's start to the minute, which a wall clock change
  * moves without a reboot) stays the last launch's while the boot clock has not gone back ([StickyBootId]); Core c3
  * added the whole uptime at each change of the id. True kernel ids are handed over as before.
  */

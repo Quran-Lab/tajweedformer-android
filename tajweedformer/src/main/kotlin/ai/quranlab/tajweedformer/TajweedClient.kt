@@ -11,6 +11,7 @@ import ai.quranlab.tajweedformer.cloud.Refusals
 import ai.quranlab.tajweedformer.cloud.RemoteConfig
 import ai.quranlab.tajweedformer.cloud.RecitedCount
 import ai.quranlab.tajweedformer.core.CoreLibrary
+import ai.quranlab.tajweedformer.core.InstallNotNow
 import ai.quranlab.tajweedformer.core.LeaseClient
 import ai.quranlab.tajweedformer.core.LeaseFailure
 import ai.quranlab.tajweedformer.core.LeaseTarget
@@ -86,7 +87,9 @@ public class TajweedClient internal constructor(
     /** The one client of the process takes its place, or the constructor fails and leaves no trace. */
     private fun start(key: String): QuranLabCloud {
         if (QuranLabKey.parse(key) == null) throw RecognizerException.InvalidAppOption("key", "it is not a Quran Lab key (qlk_v1_...)")
-        CURRENT.get()?.takeIf { it.byWork && it !== this }?.let { w -> try { w.close() } catch (_: Exception) {} }
+        // the platform work's Client goes without this constructor waiting (Application.onCreate
+        // must never block): what it shares is let go at once, the rest of its close runs on a thread of its own
+        CURRENT.get()?.takeIf { it.byWork && it !== this }?.let { w -> try { w.close(wait = false) } catch (_: Exception) {} }
         if (!CURRENT.compareAndSet(null, this)) throw RecognizerException.ClientExists()
         try {
             platform.cloud.storage.mkdirs()
@@ -138,9 +141,9 @@ public class TajweedClient internal constructor(
         platform.lifecycle?.let { undo += it(this) }
         // without a lifecycle of its own (the desktop JVM), or made while the app is already in the foreground (Android:
         // a client made after the first activity started, as a Flutter app makes it), the making of the client is the
-        // app's opening: a launch counted and the day's registration (Stage B, the Flutter port: such a client counted
+        // app's opening: a launch counted and the day's registration (before, such a client counted
         // neither until the app went to the background and came back)
-        // plan A2 (SDK 4.0.5): the API connection opens while the Client starts
+        // SDK 4.0.5: the API connection opens while the Client starts
         if (autoLaunch) cloud.preconnect()
         if (autoLaunch) work.execute {
             try { cloud.launch(heldRevision(), foreground = platform.lifecycle == null || platform.inForegroundAtStart) } catch (_: Exception) {}
@@ -176,6 +179,11 @@ public class TajweedClient internal constructor(
      * The Model for this app. The first call downloads it (the CPU set of the context in use, about 57 MB), verifies
      * every file, opens the engine and warms it; later calls open what is on the device, and return the Model that is
      * already open. Call it early (at app start) so the first take starts at once.
+     *
+     * When Quran Lab names a newer build, the build on the device still opens at once, and the newer one downloads in
+     * the background. A later call that opens a model (after `close()`, or in the next process) tries the newer build
+     * first and uses it from then on only if it opens and runs on this device; otherwise the build the device has stays
+     * in use and the newer one is not tried again. An update never leaves the device without a model that opens.
      *
      * [version] pins a model version (`"4.0.0"`); null takes the version Quran Lab serves this app. Errors:
      * `needs_connection` (the SDK needs to reach Quran Lab to continue, and there is no connection), `download_failed`,
@@ -217,7 +225,7 @@ public class TajweedClient internal constructor(
             // the Core opens one model at a time and installs nothing while one is open: the open Model goes first
             model?.close()
             model = null
-            // Gate C (SDK 4.0.1): the opened Model becomes the Client's, or is closed; never dropped ([openKept]). SDK
+            // SDK 4.0.1: the opened Model becomes the Client's, or is closed; never dropped ([openKept]). SDK
             // 4.0.3: never the Model of a Client that was closed while it opened (close() found no Model to close): it
             // is closed here, on the IO side right after the open (no wait for the caller's thread) and again when it
             // would be handed over, and the call fails as a call on a closed Client does. Left open, it would hold the
@@ -252,7 +260,8 @@ public class TajweedClient internal constructor(
      * Downloads and verifies the model ahead of use, without opening it. [onProgress] gets the bytes done and the
      * total of the download. A download that was cut resumes where it stopped at the next call; when everything is
      * on the device the call does nothing. It downloads on whatever network the device has (mobile data too): no
-     * download of the SDK waits for Wi-Fi. Safe to call at every app start.
+     * download of the SDK waits for Wi-Fi. Safe to call at every app start. A newer build of a model the device already
+     * has is downloaded beside it, and `model()` takes it at its next open (see there).
      */
     @JvmOverloads
     public suspend fun prefetch(onProgress: ((done: Long, total: Long) -> Unit)? = null): Unit = tracked {
@@ -262,16 +271,35 @@ public class TajweedClient internal constructor(
         val joined = onProgress?.also { resumeListeners += it }
         try {
             checkOpen()
+            var update: Target? = null
             modelLock.withLock {
                 joined?.let { resumeListeners -= it }
                 checkOpen()
                 withContext(Dispatchers.IO) {
                     runInterruptible {
                         val target = target(cloud.modelVersion, refresh = true)
-                        val store = store(target)
-                        admit(store, target)
-                        download(store, target, onProgress)
+                        // SDK 4.1.0: a newer build while the current one opens on the device is an update: downloaded
+                        // beside it with no lease, current at a later open once its trial open succeeds
+                        if (heldBuild(target, cloud.modelVersion) != null) {
+                            update = target
+                        } else {
+                            val store = store(target)
+                            admit(store, target)
+                            download(store, target, onProgress)
+                        }
                         Unit
+                    }
+                }
+            }
+            // the update downloads and is prepared outside the model lock, so a model() of the app
+            // meanwhile hands back the open Model or opens the current build at once
+            update?.let { u ->
+                withContext(Dispatchers.IO) {
+                    runInterruptible {
+                        if (updateRecord()?.let { it.build == u.build && it.refused } != true) {
+                            updateDownload(u, onProgress, DownloadCarrier.CALL, backgroundCancel, wait = true)
+                            prepareUpdate(u)
+                        }
                     }
                 }
             }
@@ -424,25 +452,63 @@ public class TajweedClient internal constructor(
     /** Ends the client: the open Model and its Session are closed, what was counted is kept on disk for the next
      *  start. A `model()` or `prefetch()` call that is downloading ends with `download_failed`, and what it had
      *  downloaded stays on the device for the next client. After it a new client can be made. */
-    override fun close() {
-        synchronized(publishLock) {
+    override fun close(): Unit = close(wait = true)
+
+    /** [close]; without [wait] (a Client the constructor replaces) nothing waits: the one-Client slot is let go at once and
+     *  the rest of the close runs on a thread of its own. */
+    internal fun close(wait: Boolean) {
+        // an update's window this Client runs ends without the caller waiting:
+        // its put-back runs on the window's own thread, and this Client's lease client stays open until it is done (the
+        // Core it shares stays the next Client's). Taken under the lock a window opens under,
+        // so no window opens once close() began
+        val (window, trial) = synchronized(publishLock) {
             if (closed) return
             closed = true
+            leases?.dir?.let { d -> ai.quranlab.tajweedformer.core.UpdateWindows.current(d)?.takeIf { it.owner === this } } to trialNow
         }
         val deadline = System.nanoTime() + ai.quranlab.tajweedformer.core.LeaseClient.CLOSE_WAIT_MS * 1_000_000
+        window?.stop()
         backgroundCancel.cancel()
+        if (!wait) {
+            // a Client that another one replaces: what it hooked into the process (the activity lifecycle, the SDK's
+            // events) is unhooked first, before anything that can wait, so the new Client hooks in after (cheap calls);
+            // its queued work goes, and the day's counts are written now, then never again from it (it seals none): the
+            // new Client loads and seals them after, and nothing of this one overwrites or repeats its own
+            for (u in undo) try { u() } catch (_: Exception) {}
+            undo.clear()
+            work.shutdownNow()
+            try { recited?.close() } catch (_: Exception) {}
+            try { cloud.telemetry.flushToDisk() } catch (_: Exception) {}
+            try { cloud.telemetry.detach() } catch (_: Exception) {}
+            CURRENT.compareAndSet(this, null)
+            Thread({ closeRest(window, trial, deadline, wait = false) }, "tajweedformer-close").apply { isDaemon = true }.start()
+            return
+        }
+        closeRest(window, trial, deadline, wait = true)
+    }
+
+    private fun closeRest(window: ai.quranlab.tajweedformer.core.SideWindow?, trial: ai.quranlab.tajweedformer.core.UpdateWindows.Trial?,
+                          deadline: Long, wait: Boolean) {
         try { model?.close() } catch (_: Exception) {}
         model = null
         try { recited?.close() } catch (_: Exception) {}
         try { cloud.telemetry.flushToDisk() } catch (_: Exception) {}
-        try { leases?.close() } catch (_: Exception) {}
+        val l = leases
+        when {
+            window != null -> window.whenEnded { try { l?.close() } catch (_: Exception) {} }
+            trial != null -> trial.whenEnded { try { l?.close() } catch (_: Exception) {} }
+            else -> try { l?.close() } catch (_: Exception) {}
+        }
         coreTicker.shutdownNow()
+        // the app's own close: unhooked once its Model closed, so a take its close ends is still counted
         for (u in undo) try { u() } catch (_: Exception) {}
-        QuranLabCloud.install(null)
+        undo.clear()
+        // the Client that replaced this one installed its own cloud already
+        if (wait) QuranLabCloud.install(null)
         work.shutdown()
         // the Client's own work in flight (a config refresh, a send point, a lease refresh) ends first, within the same
         // bound as the lease's: nothing it writes lands after close() returns, when a new Client may start on the storage
-        if (Thread.currentThread() !== workThread) try {
+        if (wait && Thread.currentThread() !== workThread) try {
             work.awaitTermination(maxOf(0L, (deadline - System.nanoTime()) / 1_000_000), java.util.concurrent.TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
@@ -577,7 +643,25 @@ public class TajweedClient internal constructor(
     private val currentFile: File get() = File(modelsDir, "current.json")
 
     /** The build last opened or downloaded on this device, or null. */
-    private fun current(): Target? = try { Target.of(Json.parse(currentFile.readText()) as Map<*, *>) } catch (_: Exception) { null }
+    private fun current(): Target? = try { AtomicFiles.readText(currentFile)?.let { Target.of(Json.parse(it) as Map<*, *>) } } catch (_: Exception) { null }
+
+    /**
+     * Contract 44.2 item 3: current.json names [t] at build [m]: a temporary file in the same folder,
+     * synced, put in place in one step ([AtomicFiles.replace]), then read back. False when any step fails: the record
+     * before stays, and the caller prunes nothing.
+     */
+    private fun writeCurrent(t: Target, m: ModelManifest): Boolean = try {
+        modelsDir.mkdirs()
+        val tmp = File(currentFile.path + ".tmp")
+        java.io.FileOutputStream(tmp).use { o ->
+            o.write(Json.write(Target(t.modelId, t.repo, m.build, m.version, t.folder, m.encryption?.keyId).json()).toByteArray())
+            o.fd.sync()
+        }
+        AtomicFiles.replace(tmp, currentFile, "current.json")
+        current()?.build == m.build
+    } catch (_: Exception) {
+        false
+    }
 
     private fun dir(t: Target): File = File(File(modelsDir, safe(t.modelId)), safe(t.build))
 
@@ -660,11 +744,28 @@ public class TajweedClient internal constructor(
     }
 
     /**
+     * SDK 4.1.0: the install's reference packs, beside the model folders (`<storage>/reference`), so
+     * `removeModels()` and every eviction of model builds leave them. Fetched from the `models` hosts in their failover
+     * order, with no key and no token (the pack is public, 43.1).
+     */
+    private val referencePacks: ReferencePacks by lazy {
+        // 43.4.2 step 6: the packs of the builds still here stay (the build in use's, a new build pending)
+        ReferencePacks(File(platform.cloud.storage, "reference"), modelHttp, cancel = backgroundCancel,
+            onDevice = { ReferencePacks.tokensOfBuilds(modelsDir) }) {
+            val e = cloud.endpoints
+            e.refresh()
+            e.models.order(e.now()).first.map { e.originOf(it).trimEnd('/') }
+        }
+    }
+
+    /**
      * The store of [t]: every model request with the key and the install's token, made in one place (SPEC 15.4). Its
      * folder is the one the last lease of this build named (18.4.5), or none yet: the config names no folder.
      */
     private fun store(t: Target): ModelStore =
-        ModelStore(dir(t), leases?.record?.takeIf { it.build == t.build }?.base ?: "", modelHttp, ModelRequestHeaders(cloud),
+        // the folder the build's last lease named: lease.json's, or its kept lease's (an update's trial, while lease.json
+        // stays the build in use's)
+        ModelStore(dir(t), leases?.record?.takeIf { it.build == t.build }?.base ?: leases?.kept(t.build)?.record?.base ?: "", modelHttp, ModelRequestHeaders(cloud),
             ManifestVerifier(platform.trustedKeys), expectBuild = t.build, expectVersion = t.version, ranges = platform.modelRanges, retry = platform.modelRetry,
             endpoints = cloud.endpoints, verdicts = manifestVerdicts, split = { splitPlan() }, ended = { failed -> cloud.downloadEnded(failed) })
 
@@ -756,7 +857,7 @@ public class TajweedClient internal constructor(
         val l = leases ?: return
         try {
             if (l.attestDue(network)) {
-                val t = current()
+                val t = leasedBuild()
                 val store = t?.let { store(it) }
                 l.backgroundTry(if (t != null && store != null) leaseTarget(store, t) else null, store?.let { ProtectedBuild.roots(it.root) }, network) { f ->
                     leaseFailedSilently(f.error)
@@ -764,11 +865,24 @@ public class TajweedClient internal constructor(
                 return
             }
             if (!l.refreshDue()) return
-            val t = current() ?: return
+            val t = leasedBuild() ?: return
             val store = store(t)
             l.refreshIfDue(leaseTarget(store, t), ProtectedBuild.roots(store.root)) { f -> leaseFailedSilently(f.error) }
         } catch (_: Exception) {
         }
+    }
+
+    /**
+     * SDK 4.1.0: the build the background's lease work is for: the OPEN Model's build (the one whose next open needs the
+     * lease), else the build current.json names. 4.0.5 renewed current.json's build, which a download of a newer build had
+     * already moved on while the old one was open, so the renewal took the open build's place in the Core.
+     */
+    private fun leasedBuild(): Target? {
+        val cur = current()
+        val m = model ?: return cur
+        if (cur != null && cur.build == m.build) return cur
+        val man = m.folder.manifest
+        return Target(man.modelId, cur?.repo ?: "", man.build, man.version, cur?.folder ?: "", man.encryption?.keyId)
     }
 
     /** Contract 24.1: a lease refresh that failed while the build went on with the lease in force (any but the network). */
@@ -896,6 +1010,10 @@ public class TajweedClient internal constructor(
             // `download_failed`, and what it had stored stays for the next Client
             if (beside == null) store.ensureCpu(b, ctx, cancel, progress, install = install, carrier = carrier)
             else besideFetch(store, t, b, ctx, ModelProfile.cpu(m, ctx), beside, progress, install, carrier, cancel)
+        } catch (n: InstallNotNow) {
+            // SDK 4.1.0: the files are on the device and a model open in the Core takes no install now. Not a failure of the
+            // download: a background run leaves the install to the next open, the app's call installs once none is open
+            if (background) ModelFolder.protected(b) else installWhenFree(store, b, ctx, cancel)
         } catch (e: TajweedError) {
             // the system refused the network; nothing came at all: there is no connection; something came and then
             // stopped: a download that resumes
@@ -911,8 +1029,7 @@ public class TajweedClient internal constructor(
             throw x
         }
         if (missing.isNotEmpty() || owedFile.exists()) settle(kind, if (kind == OwedDownload.CONTEXT) ctx else null, job = !background)
-        modelsDir.mkdirs()
-        try { currentFile.writeText(Json.write(Target(t.modelId, t.repo, m.build, m.version, t.folder, m.encryption?.keyId).json())) } catch (_: Exception) {}
+        writeCurrent(t, m)
         return folder
     }
 
@@ -927,6 +1044,9 @@ public class TajweedClient internal constructor(
      * written again without it at the Client's start ([oweAgain]).
      */
     private val owedFile: File get() = File(modelsDir, "download.json")
+
+    /** The owed record as it stands, read under its lock (never between another Client's read and write of it). */
+    private fun owedRecord(): OwedRecord? = try { synchronized(owedLock) { OwedRecord.read(owedFile) } } catch (_: Exception) { null }
 
     private fun owe(d: OwedDownload) {
         val bg = platform.downloads ?: return
@@ -962,7 +1082,7 @@ public class TajweedClient internal constructor(
     private fun leaseBeside(store: ModelStore, t: Target): BesideLease? {
         val l = leases ?: return null
         if (!CoreLibrary.available) return null
-        val d = OwedRecord.read(owedFile)?.cpu() ?: return null
+        val d = owedRecord()?.cpu() ?: return null
         if (d.build != null && d.build != t.build) return null
         if (!File(store.root, ModelManifest.FILE_NAME).isFile) return null
         if (l.inForce(t.build)) return null
@@ -1078,7 +1198,7 @@ public class TajweedClient internal constructor(
         try {
             val o = Json.parse(owedFile.readText()) as? Map<*, *> ?: return false
             if (!o.containsKey("unmetered_only")) return false
-            OwedRecord.write(owedFile, OwedRecord.read(owedFile) ?: return false)
+            synchronized(owedLock) { OwedRecord.write(owedFile, OwedRecord.read(owedFile) ?: return false) }
         } catch (_: Exception) {
             return false
         }
@@ -1117,8 +1237,9 @@ public class TajweedClient internal constructor(
         else try { OwedRecord.write(owedFile, OwedRecord(r.version, left)) } catch (_: Exception) {}
     }
 
-    /** The owed record is read and written whole by one thread at a time. */
-    private val owedLock = Any()
+    /** The owed record is read and written whole by one thread at a time, whatever Client of the storage it is in (SDK
+     *  4.1.0: 4.0.5's lock was the Client's own, and the platform's work and the app's Client wrote over each other). */
+    private val owedLock: Any get() = OwedRecord.lockFor(owedFile)
 
     /** Whether a download that failed this way may go on later by itself: the network, a failure of the server (5xx,
      *  after the call's own resumes), or the call was ended. */
@@ -1179,11 +1300,11 @@ public class TajweedClient internal constructor(
 
     /**
      * The owed downloads of the app ([sdk] false: the CPU set, another context, the reference data) or of the SDK (the
-     * accelerator's build, and an update's entry, which Android never writes), from the record as it stands now.
+     * accelerator's build, and SDK 4.1.0's update of the build, [updateDownload]), from the record as it stands now.
      */
     private fun resumeKinds(by: String, cancel: Cancellation, sdk: Boolean): Continued {
         if (closed) return Continued.DONE
-        val o = OwedRecord.read(owedFile) ?: return Continued.DONE
+        val o = owedRecord() ?: return Continued.DONE
         val mine = o.downloads.filter { (it.by == OwedDownload.SDK || it.kind in SDK_KINDS) == sdk }
         if (mine.isEmpty()) return Continued.DONE
         // 38.5: the hosts and P from the config in force on the device, not a new config request before the resume (a
@@ -1196,8 +1317,8 @@ public class TajweedClient internal constructor(
 
     /**
      * SDK 4.0.5: every owed download of [o], the app's first (the CPU set, another context,
-     * the reference data), then the SDK's (the accelerator's build; Android has no download of an update of its own: a
-     * newer build comes as the app's next first install). One that names another build than the config in force ended
+     * the reference data), then the SDK's (SDK 4.1.0: the update of the build, [updateDownload], while the current build
+     * stays open; the accelerator's build). One that names another build than the config in force ended
      * when the build moved on: the app's CPU set moves to the new build (its manifest first), anything else is dropped.
      * Each goes on from its kept bytes; one that fails leaves its entry and the next is still tried. The worst outcome is
      * the run's ([Continued.RETRY] before [Continued.GAVE_UP]).
@@ -1221,7 +1342,12 @@ public class TajweedClient internal constructor(
                     OwedDownload.CONTEXT -> download(store, t, progress, background = true, by = by, cancel = cancel, context = d.context)
                     OwedDownload.REFERENCE -> resumeReference(store, t, cancel, carrierOf(by, true))
                     OwedDownload.ACCELERATOR -> resumeAccelerator(store, t, d.context, cancel, carrierOf(by, true))
-                    // an update of the build: no such download on Android (a newer build is the app's first install)
+                    // SDK 4.1.0: the update downloading beside the current build (no current build whole on the device any
+                    // more: the build in force is the app's first install, and this entry is not owed)
+                    OwedDownload.UPDATE -> if (heldBuild(t, o.version) != null) {
+                        updateDownload(t, null, by, cancel, wait = true)
+                        prepareUpdate(t)
+                    } else settle(d.kind, d.context, job = false)
                     else -> settle(d.kind, d.context, job = false)
                 }
             } catch (e: TajweedError) {
@@ -1239,9 +1365,10 @@ public class TajweedClient internal constructor(
         val files = ModelProfile.reference(b.manifest).filter { it.encoding == ModelManifest.Encoding.QLE1 && !b.installed(it) }
         if (files.isNotEmpty()) {
             store.fetch(files.filter { !store.downloader.isInPlace(it) }, cancel, carrier)
-            // with a model open the forms wait for the next open (prepareReference), and the entry with them
+            // with a model open the forms wait for the next open (prepareReference), and the entry with them; SDK 4.1.0:
+            // also one the Core still holds open (InstallNotNow)
             if (model != null) return
-            b.install(files, { store.downloader.isInPlace(it) }, { store.downloader.local(it) })
+            try { b.install(files, { store.downloader.isInPlace(it) }, { store.downloader.local(it) }) } catch (_: InstallNotNow) { return }
         }
         settle(OwedDownload.REFERENCE, null, job = false)
     }
@@ -1262,32 +1389,749 @@ public class TajweedClient internal constructor(
     internal val downloadOwed: Boolean get() = owedFile.isFile
 
     private fun openModel(version: String?): TajweedModel {
+        // marked as an open of the storage before an update's window is ended, so no window
+        // starts during it
+        val d = leases?.dir
+        d?.let { ai.quranlab.tajweedformer.core.UpdateWindows.openBegins(it) }
+        try {
+            return openModelMarked(version)
+        } finally {
+            d?.let { ai.quranlab.tajweedformer.core.UpdateWindows.openEnds(it) }
+        }
+    }
+
+    private fun openModelMarked(version: String?): TajweedModel {
         // the first open of a process asks the config, unless one was answered in the last minutes (28.11 item 5: also by
         // an earlier process, so a restart does not ask again at once)
         val t = target(version, refresh = cloud.lastConfigAt == 0L && !cloud.configFresh())
+        // SDK 4.1.0 (an update never stops a working install, and recitation goes on with the old build while a
+        // new one downloads): a newer build the config names while the current build opens on the device is an update.
+        // The current build opens now; the update downloads in the background and is prepared there (its lease kept and
+        // its files installed, [prepareUpdate]); a later open is its trial, with no request on the learner's path, and it
+        // becomes current only once that open succeeds. 4.0.5 leased the new build at once (the open build's lease gone
+        // from the Core), made the learner wait for its download, wrote current.json and deleted every other build
+        // before the new one had opened once
+        // 44.3: an update's window ends before the open (its lease back in the Core); a background trial still in its lease
+        // or install ends, one in its open, warm chunk and close is waited for, at most TAKE_WAIT_MS (marked as an open
+        // before, so none begins after this)
+        endWindow()
+        leases?.dir?.let { d ->
+            ai.quranlab.tajweedformer.core.UpdateWindows.endTrial(d, TAKE_WAIT_MS, sparing = this)
+        }
+        val held = heldBuild(t, version) ?: run {
+            // contract 44.2 item 4: a failed-build record never blocks a first install, and the record goes
+            updateRecord()?.takeIf { it.build == t.build }?.let { try { updateFile.delete() } catch (_: Exception) {} }
+            return openBuild(t)
+        }
+        updateStart(t)
+        val u = updateRecord()?.takeIf { it.build == t.build }
+        if (u != null && !u.refused && u.ready && u.prepared && platform.cloud.clock() >= UpdateRecord.live(u.holdUntilMs, platform.cloud.clock())) trial(t, held, u)?.let { return it }
+        cloud.reportModel = held.version to held.build
+        val keep = t.build.takeIf { updateRecord()?.let { r -> r.build == t.build && r.refused } != true }
+        return try {
+            openBuild(held, keep = keep, context = openContext(held)).also { if (keep != null) updateLater(t) }
+        } catch (e: Throwable) {
+            // 44.5 item 1 (1.23.3): the build in use cannot be leased any more and a whole newer
+            // build is on the device: its window, its trial and its open, within the open's bound; else that work goes on
+            // in the background and this open fails with the build in use's error
+            if (keep != null && !closed && e !is InterruptedException && e !is kotlinx.coroutines.CancellationException) {
+                rescue(t, held)?.let { return it }
+                // not downloaded yet: its download starts now (only an open that succeeds started it before)
+                if (updateRecord()?.let { it.build == t.build && it.ready } != true) updateLater(t)
+            }
+            throw e
+        }
+    }
+
+    /**
+     * A model() whose build in use cannot be leased ([LeaseClient.unleasable]) with the update
+     * [t] downloaded: the update's window (no model open, nothing to put back) runs on a thread of its own and is waited
+     * for at most [TAKE_WAIT_MS]; prepared by then, its trial runs here and its Model is the open's. Null: no rescue now
+     * (the window, when it runs on, is followed by the trial in the background).
+     */
+    private fun rescue(t: Target, held: Target): TajweedModel? {
+        val l = leases ?: return null
+        if (!l.unleasable(held.build)) return null
+        val u = updateRecord()?.takeIf { it.build == t.build && it.ready && !it.refused } ?: return null
+        val now = platform.cloud.clock()
+        if (now < UpdateRecord.live(u.holdUntilMs, now)) return null
+        if (!u.prepared) {
+            val done = java.util.concurrent.CountDownLatch(1)
+            try {
+                Thread({ try { prepareUpdate(t, rescue = true) } catch (_: Exception) {} finally { done.countDown() } }, "tajweedformer-rescue")
+                    .apply { isDaemon = true }.start()
+            } catch (_: Exception) {
+                return null
+            }
+            if (!done.await(TAKE_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)) return null
+        }
+        val p = updateRecord()?.takeIf { it.build == t.build && it.prepared && !it.refused } ?: return null
+        return trial(t, held, p)
+    }
+
+    /**
+     * SDK 4.1.0: the build current.json names when it can serve [version] while the config names [t], another build, and
+     * it opens on the device with no download ([openContext]: any of its contexts whole; the
+     * config's context or an optional file missing never makes the newer build a first install). Null: no update (the
+     * config names the current build, or nothing of a current build opens, so the named build is the install's first).
+     */
+    private fun heldBuild(t: Target, version: String?): Target? {
+        val cur = current() ?: return null
+        if (cur.build == t.build || (version != null && cur.version != version)) return null
+        return cur.takeIf { openContext(it) != null }
+    }
+
+    /**
+     * The context [t]'s build opens in on this device with no download: the config's first one
+     * when its CPU set is whole (installed by the Core, or in place for an install that needs no network), else the first
+     * of its contexts that is. Null: nothing of it opens without a download.
+     */
+    private fun openContext(t: Target): String? {
         val store = store(t)
-        admit(store, t)
-        val folder = download(store, t, null, install = true)
-        val b = folder.protected!!
-        // the sample clips (0.6 MB, plain) come with the model when they can; a build or a network without them still opens
-        try { store.fetch(ModelProfile.selfTest(folder.manifest, folder.defaultContext)) } catch (_: Exception) {}
-        // older builds of this model are no longer served to this app: their files go
+        val f = File(store.root, ModelManifest.FILE_NAME)
+        if (!f.isFile) return null
+        val m = try { ModelManifest.parse(f.readBytes()) } catch (_: Exception) { return null }
+        val device = File(store.root, "device")
+        fun whole(ctx: String) = try {
+            ModelProfile.cpu(m, ctx).all { e ->
+                if (e.encoding == ModelManifest.Encoding.QLE1) File(device, e.localPath).isFile || store.downloader.isInPlace(e)
+                else File(store.root, e.localPath).let { it.isFile && it.length() == e.localSize }
+            }
+        } catch (_: Exception) {
+            false
+        }
+        return (listOf(firstContext(m)) + m.contexts).distinct().firstOrNull { whole(it) }
+    }
+
+    /** SDK 4.1.0: `models/update.json` ([UpdateRecord]), inside `models/`, so a stop and [removeModels] take it away. */
+    private val updateFile: File get() = File(modelsDir, "update.json")
+
+    private fun updateRecord(): UpdateRecord? = UpdateRecord.read(updateFile)
+
+    private fun saveUpdate(r: UpdateRecord) = try { UpdateRecord.write(updateFile, r) } catch (_: Exception) {}
+
+    /** [build]'s update record changed in one step under its per-file lock (no change made meanwhile is
+     *  lost); null when the record is another build's, or it could not be written. */
+    private fun editUpdate(build: String, change: (UpdateRecord) -> UpdateRecord): UpdateRecord? =
+        try { UpdateRecord.edit(updateFile, build, change) } catch (_: Exception) { null }
+
+    /** Contract 44.6 item 2: no window or trial of the update [t] before [untilMs] (the device's clock). */
+    private fun holdUpdate(t: Target, untilMs: Long) {
+        editUpdate(t.build) { it.copy(holdUntilMs = maxOf(UpdateRecord.live(it.holdUntilMs, platform.cloud.clock()), untilMs)) }
+    }
+
+    /** One update download, preparation or trial of the Client at a time ([updateDownload] holds it while it downloads; a
+     *  trial that finds it held is not tried now: the learner never waits for an update). */
+    private val updateLock = java.util.concurrent.locks.ReentrantLock()
+
+    /** The update's background work is running ([updateLater]). */
+    private val updating = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * SDK 4.1.0: the update [t] downloads ([updateDownload]) and is prepared ([prepareUpdate]) in the background, on a
+     * thread of its own (never the Client's work thread, which the minute's tick and the lease use). Once at a time; what
+     * is not done now is done at the next open, by the platform's work (its owed entry, 38.3 kind `update`) or at the
+     * next start.
+     */
+    private fun updateLater(t: Target) {
+        if (closed || !updating.compareAndSet(false, true)) return
         try {
-            dir(t).parentFile?.listFiles { f -> f.isDirectory && f != dir(t) }?.forEach { platform.deleteTree(it) }
+            Thread({
+                try {
+                    updateDownload(t, null, DownloadCarrier.CALL, backgroundCancel)
+                    prepareUpdate(t)
+                } catch (_: Exception) {
+                } finally {
+                    updating.set(false)
+                }
+            }, "tajweedformer-update").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start()
+        } catch (_: Exception) {
+            updating.set(false)
+        }
+    }
+
+    /**
+     * SDK 4.1.0: the update [t]'s CPU set (the context it opens first), its sample clips and its reference data onto the
+     * device, nothing installed and NO lease asked: the Core keeps the open build's lease while this runs (4.0.5 leased the
+     * new build at once, and the next open of the old one was refused, QLC_E_LEASE `key_id`). The files come from
+     * the folder a lease answer named for the build, else from the folder every lease answer names for it ([namedFolder],
+     * 18.4.1 item 4), kept unconfirmed until its lease names it (38.6). Owed from its first request (38.3 kind `update`)
+     * until its files are in place; then [UpdateRecord.ready].
+     *
+     * Contract 44.4: a fetch that fails is not now (stage `fetch`), never the build's fault, and holds nothing; the host or
+     * security signal of a file whose SHA-256 is not the manifest's or a manifest that does not verify still goes out
+     * ([trialEnded]). A manifest a check refuses is fetched again after
+     * [UpdateRecord.MANIFEST_HOLD_MS] ([UpdateRecord.fetchAfterMs], the download's own bound, never the trial's hold).
+     */
+    private fun updateDownload(t: Target, onProgress: ((Long, Long) -> Unit)?, by: String, cancel: Cancellation, wait: Boolean = false) {
+        if (wait) updateLock.lockInterruptibly() else if (!updateLock.tryLock()) return
+        try {
+            if (closed) return
+            updateStart(t)
+            val before = updateRecord()?.takeIf { it.build == t.build }
+            val now = platform.cloud.clock()
+            if (before?.refused == true || before?.ready == true ||
+                (before != null && (now < UpdateRecord.live(before.holdUntilMs, now) || now < UpdateRecord.live(before.fetchAfterMs, now)))) return
+            val store = store(t)
+            admit(store, t)
+            val answered = leases?.record?.takeIf { it.build == t.build }?.base
+            val folder = before?.folder ?: answered ?: namedFolder(t)
+            val confirmed = before?.confirmed ?: (answered != null)
+            var r = before ?: UpdateRecord(t.build, t.modelId, t.version, folder, confirmed)
+            // a new record only where there is none of the build (another thread may have written it meanwhile)
+            if (before == null) synchronized(AtomicFiles.lockFor(updateFile)) { if (updateRecord()?.build != t.build) saveUpdate(r) }
+            store.filesBase = folder
+            owe(OwedDownload(OwedDownload.UPDATE, t.build, t.modelId, null, OwedDownload.SDK, folder, confirmed))
+            try {
+                val m = try {
+                    store.manifest(refresh = !File(store.root, ModelManifest.FILE_NAME).isFile)
+                } catch (e: TajweedError) {
+                    if (e is RecognizerException.ModelIncompatible || e is RecognizerException.SignatureInvalid || e is RecognizerException.ManifestInvalid ||
+                        e is RecognizerException.ChecksumMismatch) fetchLater(t)
+                    throw e
+                }
+                if (t.keyId != null && m.encryption?.keyId != t.keyId) {
+                    fetchLater(t)
+                    return
+                }
+                val b = protectedBuild(store, m)
+                val ctx = firstContext(m)
+                val carrier = carrierOf(by, true)
+                val progress: ((ProfileProgress) -> Unit)? = onProgress?.let { p -> { x: ProfileProgress -> try { p(x.bytes, x.total) } catch (_: Exception) {} } }
+                store.fetchCpu(b, ctx, cancel, progress, carrier)
+                // the sample clips and the reference data come with it, so its trial fetches nothing
+                store.fetch(ModelProfile.selfTest(m, ctx).filter { !store.downloader.isInPlace(it) }, cancel, carrier)
+                store.fetch(ModelProfile.reference(m).filter { !b.installed(it) && !store.downloader.isInPlace(it) }, cancel, carrier)
+                // its recited file too (44.3: the trial fetches nothing; the next open after the switch installs it)
+                // (for the count only: one that cannot be had now never fails the update; a later open fetches it as before)
+                if (recitedWanted()) try {
+                    store.fetch(m.files.filter { it.role in RECITED_ROLES && it.forPlatform(SdkInfo.PLATFORM) && !store.downloader.isInPlace(it) }, cancel, carrier)
+                } catch (e: InterruptedException) {
+                    throw e
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // the download was stopped (the SDK's own cancel, the work's stop): that ends the update's download
+                    if (cancelled(e) || cancel.isCancelled) throw e
+                    // a file that did not verify still sends its signal (44.4: checksum_mismatch, signature_invalid)
+                    sendSignal(t, UpdateOutcomes.FETCH, e)
+                }
+            } catch (e: Throwable) {
+                if (e !is InterruptedException && e !is kotlinx.coroutines.CancellationException) trialEnded(t, UpdateOutcomes.FETCH, e, afterLease = false, fresh = false)
+                throw e
+            }
+            // the owed entry stays until the update is current or failed (becameCurrent,
+            // updateRefused), so the platform's work prepares it again at each start (a rescue among them)
+            editUpdate(t.build) { it.copy(ready = true) }
+        } finally {
+            updateLock.unlock()
+        }
+    }
+
+    /** The update's manifest is fetched again after [UpdateRecord.MANIFEST_HOLD_MS]. */
+    private fun fetchLater(t: Target) {
+        editUpdate(t.build) { it.copy(fetchAfterMs = platform.cloud.clock() + UpdateRecord.MANIFEST_HOLD_MS) }
+    }
+
+    /**
+     * 18.4.1 item 4: the folder the server names in every lease answer for the build of [t] (the path `/models`,
+     * the config's `model`, the build, the config's `folder`), on the first `models` host (28.4: the path is asked of the
+     * `models` hosts in their failover order). Bytes from it are used only once a lease answer names it (38.6).
+     */
+    private fun namedFolder(t: Target): String =
+        "https://${ai.quranlab.tajweedformer.cloud.HostNames.MODELS[0]}/models/${t.repo.trim('/')}/${t.build}/${t.folder.trim('/')}/"
+
+    /**
+     * Contract 44.3 and 44.5: the update [t]'s window in the background, never on the
+     * learner's path. After the free checks (44.6 item 1: online, no take running, no refusal, a current build that opens
+     * and whose lease is kept, the update's files whole) and outside its hold and its own lease row's wait: its lease taken
+     * as its own business ([LeaseClient.sideLease]: never the build in use's row, grace or refusal, and never told to the
+     * Core) and kept, its folder checked (38.6), its files installed by the Core where it allows that beside the open build
+     * (the rest at the trial). Then the build in use's kept lease goes back into the Core with no network, but only when the
+     * Core accepted the update's lease in this window, and never after a verified stop (44.5 item 4). Every way the window
+     * ends is classified by [UpdateOutcomes] ([trialEnded]).
+     */
+    private fun prepareUpdate(t: Target, rescue: Boolean = false) {
+        val l = leases ?: return
+        // prepared already: its trial is the next open's. For a build in use that cannot be leased (it stays owed for this)
+        // the trial runs here in the background, its holds respected; otherwise nothing more is owed for it
+        updateRecord()?.takeIf { it.build == t.build && it.prepared && it.ready && !it.refused }?.let {
+            val held = current()?.takeIf { h -> h.build != t.build }
+            if (held != null && l.unleasable(held.build)) backgroundTrial(t, held) else settle(OwedDownload.UPDATE, null, job = true)
+            return
+        }
+        if (closed || !updateLock.tryLock()) return
+        var trialAfter: Pair<Target, Target>? = null
+        try {
+            updateStart(t)
+            val u = updateRecord()?.takeIf { it.build == t.build } ?: return
+            val now = platform.cloud.clock()
+            if (!u.ready || u.refused || u.prepared || now < UpdateRecord.live(u.holdUntilMs, now) || now < UpdateRecord.live(u.leaseRetryAtMs, now)) return
+            if (now < UpdateRecord.live(ai.quranlab.tajweedformer.core.UpdateWindows.sideFails[sideKey(t)]?.second ?: 0L, now)) return
+            if (offline() || model?.sessionOpen == true || cloud.refusals.current != null || removalOwed.exists()) return
+            val held = current()?.takeIf { it.build != t.build && openContext(it) != null } ?: return
+            val heldStore = store(held)
+            val heldManifest = try { File(heldStore.root, ModelManifest.FILE_NAME).readBytes() } catch (_: Exception) { return }
+            val store = store(t)
+            store.filesBase = u.folder
+            val m = try { store.manifest() } catch (_: Exception) { return }
+            val b = protectedBuild(store, m)
+            val ctx = firstContext(m)
+            if (store.missingCpu(ctx, b).isNotEmpty()) {
+                editUpdate(t.build) { it.copy(ready = false) }
+                return
+            }
+            // a window takes the build in use's lease out of the Core and puts it back after: it starts only
+            // while that lease (kept) is valid at the Core's clock with a margin, never in its grace, and the Core holds it;
+            // else that build's lease is asked first, here in the background, as an ordinary attempt (its row's
+            // wait and the 30-minute floor hold)
+            val heldTarget = leaseTarget(heldStore, held)
+            val heldRoots = ProtectedBuild.roots(heldStore.root)
+            // contract 44.5 item 1 (amended 2026-12-05, 1.23.3): a build in use that cannot be
+            // leased any more (its lease ended past any grace, its last attempt refused or failed: a build no longer leased,
+            // 404 build_unknown) never strands the update: the window runs anyway, with no model open and nothing to keep or
+            // put back, and the trial follows, the only way the install gets a working model again
+            var bare = false
+            if (!l.healthy(held.build, WINDOW_MARGIN_MS)) {
+                if (!l.unleasable(held.build)) l.renewInBackground(heldTarget, heldRoots)
+                // looked at again after the attempt just made (its refusal is what makes the build
+                // in use one that cannot be leased, after an idle time with no failure in its row)
+                if (!l.healthy(held.build, WINDOW_MARGIN_MS)) {
+                    if (l.unleasable(held.build) && model == null) {
+                        bare = true
+                    } else {
+                        onPrepare?.invoke("held_lease")
+                        return
+                    }
+                }
+            }
+            // 44.7 item 2: the window, one per storage in the process whatever Client runs it, which a take,
+            // an open or a close ends; visible before the check that no take runs, so a take that starts after it finds it
+            val w = ai.quranlab.tajweedformer.core.SideWindow(t.build, owner = this)
+            // under the lock close() takes, so a Client that began to close opens none
+            if (!synchronized(publishLock) { !closed && ai.quranlab.tajweedformer.core.UpdateWindows.open(l.dir, w) }) return
+            var stage = UpdateOutcomes.LEASE
+            var fresh = false
+            var done: UpdateRecord? = null
+            var refusedPutBack = false
+            try {
+                if (model?.sessionOpen == true) throw UpdateOutcomes.NotNow("take_running")
+                // nor during the app's open (it marks itself before it ends a window)
+                if (!rescue && ai.quranlab.tajweedformer.core.UpdateWindows.opening(l.dir)) throw UpdateOutcomes.NotNow("take_running")
+                if (bare && model != null) throw UpdateOutcomes.NotNow("take_running")
+                try {
+                    // 44.3 item 3: the update's kept lease when the Core takes it, with no request; else
+                    // its lease is asked (an answer that comes after a take ended the window is kept for the next one)
+                    if (!w.acceptingKept { l.acceptKept(t.build, store.manifestBytes()) }) {
+                        if (w.isStopped) throw ai.quranlab.tajweedformer.core.SideStopped()
+                        l.sideLease(leaseTarget(store, t), ProtectedBuild.roots(store.root), w)
+                    }
+                } catch (f: LeaseFailure) {
+                    // 44.6 item 3: a row of its own; 44.5 item 4: no lease of it in the Core, nothing is put back
+                    if (!f.stopped) sideLeaseFailed(t, f)
+                    trialEnded(t, stage, f, afterLease = w.wasAccepted, fresh = false)
+                    return
+                } catch (x: ai.quranlab.tajweedformer.core.SideStopped) {
+                    // a take started before the answer: its lease never went into the Core (nothing to put back, no hold)
+                    throw UpdateOutcomes.NotNow("take_started", x)
+                }
+                // the window: a death from here on is found at the next start (44.5 item 2)
+                ai.quranlab.tajweedformer.core.UpdateWindows.sideFails.remove(sideKey(t))
+                var r = editUpdate(t.build) { it.copy(window = true, leaseFails = 0, leaseRetryAtMs = 0) } ?: u
+                val base = l.kept(t.build)?.record?.base
+                if (!r.confirmed) {
+                    if (base == null || !samePath(base, r.folder)) {
+                        // 38.6: bytes from a folder no answer named are used only once one does; the answer's folder is
+                        // where they come from now, and the trial is not now until they are (44.3 item 3)
+                        stage = UpdateOutcomes.FETCH
+                        val dropped = ModelProfile.cpu(m, ctx).filter { !b.installed(it) }.count { store.downloader.drop(it) }
+                        store.restartedAhead(Restart.OTHER, dropped)
+                        editUpdate(t.build) { it.copy(folder = base ?: it.folder, confirmed = base != null, ready = false) }
+                        reowe(OwedDownload.UPDATE) { it.copy(folder = base, confirmed = base != null) }
+                        trialEnded(t, stage, UpdateOutcomes.NotNow("files_incomplete"), afterLease = true, fresh = false)
+                        return
+                    }
+                    r = editUpdate(t.build) { it.copy(confirmed = true) } ?: r.copy(confirmed = true)
+                }
+                base?.let { store.filesBase = it }
+                // its files installed under its own lease, which the window put into the Core (lease.json stays the build in
+                // use's), where the Core allows it beside the open build; the rest at the trial, with no
+                // model open. Device forms this step makes are fresh (44.1)
+                stage = UpdateOutcomes.INSTALL
+                if (w.isStopped) throw UpdateOutcomes.NotNow("take_started")
+                run {
+                    val todo = ModelProfile.cpu(m, ctx).filter { it.encoding == ModelManifest.Encoding.QLE1 && !b.installed(it) }
+                    // a refusal of a form this step installs is the build's own (44.1); what each file's install made is
+                    // fresh for this process only (never a flag on disk)
+                    if (todo.isNotEmpty()) fresh = true
+                    // one file at a time: a take that starts ends the window between files (44.7 item 2)
+                    for (e in todo) {
+                        if (w.isStopped) throw UpdateOutcomes.NotNow("take_started")
+                        onWindowInstall?.invoke(e.path)
+                        try {
+                            b.install(listOf(e), { store.downloader.isInPlace(it) }, { store.downloader.local(it) })
+                            ai.quranlab.tajweedformer.core.UpdateWindows.madeFresh(l.dir, t.build, e.path)
+                        } catch (_: InstallNotNow) {
+                            break
+                        } catch (x: ai.quranlab.tajweedformer.core.SideStopped) {
+                            throw UpdateOutcomes.NotNow("take_started", x)
+                        }
+                    }
+                }
+                if (w.isStopped) throw UpdateOutcomes.NotNow("take_started")
+                done = updateRecord()?.takeIf { it.build == t.build } ?: r
+            } catch (e: Throwable) {
+                trialEnded(t, stage, e, afterLease = w.wasAccepted, fresh = fresh)
+            } finally {
+                // 44.5 items 2 and 4: the build in use's lease back in the Core, with no network, only after the Core
+                // accepted the update's lease here ([LeaseClient.putBack] puts nothing into a stopped Core, and leaves
+                // lease.json the build in use's newest); none for a build in use that cannot be leased (1.23.3). Then the
+                // window ends, and a take, an open or a close waiting for it goes on (44.7 item 2)
+                try {
+                    if (!bare && w.wasAccepted && !l.putBack(held.build, heldManifest)) refusedPutBack = true
+                    editUpdate(t.build) { if (it.window) it.copy(window = false) else it }
+                } finally {
+                    ai.quranlab.tajweedformer.core.UpdateWindows.close(l.dir, w)
+                    w.end()
+                    try { onWindowEnd?.invoke() } catch (_: Exception) {}
+                }
+            }
+            // a refused put-back (44.5 item 3): the build in use's lease asked again only once the window
+            // has ended (no request inside it, so a take or an open never waits on the network),
+            // as an ordinary background attempt
+            if (refusedPutBack && !closed) l.renewInBackground(heldTarget, heldRoots)
+            // prepared only once the current build's lease is back
+            if (done != null) {
+                editUpdate(t.build) { it.copy(prepared = true, window = false) }
+                // the platform's work has nothing more to do for it until the next open (its trial); only an update that
+                // rescues a build in use that cannot be leased stays owed, so the work tries it again
+                if (bare) trialAfter = t to held else settle(OwedDownload.UPDATE, null, job = true)
+            }
+        } finally {
+            updateLock.unlock()
+        }
+        // 1.23.3: after a window for a build in use that cannot be leased, the trial at once, with no model open; passed,
+        // the new build is current (its open then needs no request)
+        trialAfter?.let { (t2, held2) -> backgroundTrial(t2, held2) }
+    }
+
+    /** 44.5 item 1 (1.23.3): the trial of a prepared update [t] in the background, with no model
+     *  open, under the model lock (an app's open that holds it runs the trial itself; one that comes after opens the build
+     *  current.json names). */
+    private fun backgroundTrial(t: Target, held: Target) {
+        // not under the model lock: an app's open ends it (in its lease or install) or waits for it, bounded; it begins
+        // only while no open of the storage runs and no Model of this Client is open
+        if (closed || model != null) return
+        val u = updateRecord()?.takeIf { it.build == t.build && it.prepared && !it.refused && it.ready } ?: return
+        if (platform.cloud.clock() < UpdateRecord.live(u.holdUntilMs, platform.cloud.clock())) return
+        try {
+            trial(t, held, u, atOpen = false)
         } catch (_: Exception) {
         }
+    }
+
+    /** Tests: called in the window before each file the update's install installs (its path), once the window ended, and
+     *  when a window was not started (why). */
+    @Volatile internal var onWindowInstall: ((String) -> Unit)? = null
+    @Volatile internal var onWindowEnd: (() -> Unit)? = null
+    @Volatile internal var onPrepare: ((String) -> Unit)? = null
+
+    /**
+     * Contract 44.7 item 2: a take starts. An update's window in progress ends at once: its lease, when not yet in the
+     * Core, never goes in, and its install stops between files. When the Core took the update's lease, the take starts
+     * only once the build in use's lease is back (the window's put-back, a local call), at most [TAKE_WAIT_MS]. The trial
+     * is not now, with no hold.
+     */
+    private suspend fun takeStarting() {
+        // suspends off the caller's thread (never the main thread), cancellable; reached from the take's
+        // reserve, before any of its Core work
+        val dir = leases?.dir ?: return
+        val w = ai.quranlab.tajweedformer.core.UpdateWindows.current(dir) ?: return
+        if (w.stop()) runInterruptible(Dispatchers.IO) { w.awaitEnd(TAKE_WAIT_MS) }
+    }
+
+    /** Contract 44.3: an open, or the Client's close, ends an update's window of the storage first, its
+     *  put-back done (at most [TAKE_WAIT_MS]); on the IO side (openModel runs there). */
+    private fun endWindow() {
+        val dir = leases?.dir ?: return
+        ai.quranlab.tajweedformer.core.UpdateWindows.end(dir, TAKE_WAIT_MS)
+    }
+
+    /** Contract 44.6 item 3: the update's lease attempt brought no lease: the next waits as 18.4.7.3 says (drawn from 600 to
+     *  1,800 s, the answer's `Retry-After` its floor), in its own row, kept across restarts; never the build in use's row. */
+    private fun sideLeaseFailed(t: Target, f: LeaseFailure) {
+        val written = editUpdate(t.build) { r ->
+            val n = r.leaseFails + 1
+            r.copy(leaseFails = n, leaseRetryAtMs = platform.cloud.clock() + LeaseClient.backoffMs(n, f.retryAfterS) { Math.random() })
+        }
+        // 44.6 item 5: the wait is kept in memory too, so a record that cannot be written (a
+        // full disk) never makes the next preparation ask again at once
+        val k = sideKey(t)
+        val n = (ai.quranlab.tajweedformer.core.UpdateWindows.sideFails[k]?.first ?: 0) + 1
+        val at = maxOf(written?.leaseRetryAtMs ?: 0L, platform.cloud.clock() + LeaseClient.backoffMs(maxOf(n, written?.leaseFails ?: 0), f.retryAfterS) { Math.random() })
+        ai.quranlab.tajweedformer.core.UpdateWindows.sideFails[k] = n to at
+    }
+
+    /** The key of [t]'s update lease wait in the process (per storage). */
+    private fun sideKey(t: Target): String = ai.quranlab.tajweedformer.core.UpdateWindows.sideKey(leases?.dir ?: platform.cloud.storage, t.build)
+
+    /**
+     * SDK 4.1.0: the trial of the update [t], prepared in the background ([u]: its lease kept, its files on the device), at
+     * a model open: no model is open in the Core (the open Model was closed first). Nothing on this path asks the network:
+     * the update's kept lease goes into the Core, its files are installed, it opens and runs one
+     * warm chunk under the sentinel ([sentinel]); then it is current. Every other way it ends is classified by
+     * [UpdateOutcomes] ([trialEnded]: failed only for the Core's E_FILE or E_MANIFEST on device forms this trial installed;
+     * everything else not now) and puts the current build's kept lease and record back into the Core with no network,
+     * which then opens. Null: the current build opens.
+     */
+    private fun trial(t: Target, held: Target, u: UpdateRecord, atOpen: Boolean = true): TajweedModel? {
+        val l = leases ?: return null
+        if (!updateLock.tryLock()) return null
+        // one trial of the storage in the process, never beside a window, whatever Client runs
+        // it; its sentinel is its own while it runs (updateStart counts no death of a live trial)
+        val tr = ai.quranlab.tajweedformer.core.UpdateWindows.Trial(owner = this, atOpen = atOpen)
+        // under the lock close() takes: no trial begins once close() began, and close() sees the one that did
+        val begun = synchronized(publishLock) {
+            (!closed && ai.quranlab.tajweedformer.core.UpdateWindows.trialBegins(l.dir, tr)).also { if (it) trialNow = tr }
+        }
+        if (!begun) {
+            updateLock.unlock()
+            return null
+        }
+        var link: AutoCloseable? = null
+        var heldManifest: ByteArray? = null
+        var inCore = false
+        var taken = false
+        // everything after the trial began is inside the try, so its finally always releases the slot, the update lock
+        // and trialNow (a stop at its first stage throws from trialAt)
+        try {
+            link = backgroundCancel.whenCancelled { tr.cancel.cancel() }
+            heldManifest = try { File(dir(held), ModelManifest.FILE_NAME).readBytes() } catch (_: Exception) { null }
+            trialFresh = false
+            onTrialBegun?.invoke()
+            trialAt(UpdateOutcomes.LEASE)
+            if (cloud.refusals.current != null || removalOwed.exists() || heldManifest == null) return null
+            val k = l.kept(t.build) ?: run { editUpdate(t.build) { it.copy(prepared = false) }; return null }
+            val store = store(t)
+            store.filesBase = k.record.base ?: u.folder
+            val m = try { store.manifest() } catch (_: Exception) { editUpdate(t.build) { it.copy(prepared = false, ready = false) }; return null }
+            val b = protectedBuild(store, m)
+            if (store.missingCpu(firstContext(m), b).isNotEmpty()) {
+                editUpdate(t.build) { it.copy(prepared = false, ready = false) }
+                return null
+            }
+            // the update's kept lease into the Core: no request (a lease the Core no longer takes is asked again in the
+            // background, at the next window). lease.json stays the build in use's (its record
+            // and row) until the switch writes the new build's ([LeaseClient.adopt])
+            // never after an open stopped the trial (the stop and this accept exclude each other)
+            val accepted = tr.whileRunning { l.acceptKept(t.build, store.manifestBytes()) } ?: throw UpdateOutcomes.NotNow("take_started")
+            if (!accepted) {
+                editUpdate(t.build) { it.copy(prepared = false) }
+                return null
+            }
+            inCore = true
+            // 44.3, 44.5 item 6 (amended 2026-12-05): the open that switches asks the network for no lease of the update
+            val opened = l.localOnly(t.build) { openBuild(t, trial = u) }
+            taken = true
+            // a background trial's Model closes before the trial ends, so an open waiting for its end finds the Core free
+            if (!atOpen) {
+                try { opened.close() } catch (_: Exception) {}
+                return null
+            }
+            return opened
+        } catch (e: Throwable) {
+            // after the switch the new build is current: no outcome and no fallback to the old build (its folder is gone);
+            // the failure goes to the caller, and the next open opens the new build
+            if (tr.switched) throw e
+            // an app's open ended it in its lease or install: not now, no hold; only a failure the stop caused (its own
+            // NotNow, or the cancellation of its install's work) is taken as the stop
+            val why = if (tr.isStopped && e !is UpdateOutcomes.NotNow && cancelled(e)) UpdateOutcomes.NotNow("take_started", e) else e
+            trialEnded(t, trialStage, why, afterLease = inCore, fresh = trialFresh)
+            if (!tr.isStopped && (e is InterruptedException || e is kotlinx.coroutines.CancellationException || cancelled(e))) throw e
+            return null
+        } finally {
+            // the current build's lease back in the Core, with no network, once the update's went in; lease.json, which the
+            // trial never wrote, keeps its newest record and row
+            try {
+                // not after the switch: the new build is current, whatever runs after it
+                if (!taken && !tr.switched && inCore && heldManifest != null) l.putBack(held.build, heldManifest)
+            } finally {
+                try { link?.close() } catch (_: Exception) {}
+                trialNow = null
+                try {
+                    ai.quranlab.tajweedformer.core.UpdateWindows.trialEnds(l.dir, tr)
+                } finally {
+                    updateLock.unlock()
+                }
+            }
+        }
+    }
+
+    /** Tests: called in a trial's install before each file (its path). */
+    @Volatile internal var onTrialInstall: ((String) -> Unit)? = null
+
+    /** Tests: called right after a trial's switch, before what follows it at the open. */
+    @Volatile internal var onSwitched: (() -> Unit)? = null
+
+    /** Tests: called in a trial right after it began, before its first stage. */
+    @Volatile internal var onTrialBegun: (() -> Unit)? = null
+
+    /** The trial this Client runs now, or null. */
+    @Volatile private var trialNow: ai.quranlab.tajweedformer.core.UpdateWindows.Trial? = null
+
+    /** The trial is at [stage]; an app's open that stopped it ends it here while it is still before its open. */
+    private fun trialAt(stage: String) {
+        trialStage = stage
+        val tr = trialNow ?: return
+        if (!tr.at(stage)) throw UpdateOutcomes.NotNow("take_started")
+    }
+
+    /** Where the trial in progress stood (its outcome names it): `lease`, `install`, `open` or `warm`. */
+    @Volatile private var trialStage = UpdateOutcomes.LEASE
+
+    /** The trial in progress opens device forms its own install step made (44.1). */
+    @Volatile private var trialFresh = false
+
+    /**
+     * Contract 44.4 "Failed" item 1: the sentinel of [t]'s trial, persisted just before the native open (`open`) and
+     * rewritten before the warm chunk (`warm`); [stage] null clears it once the warm chunk passed. A sentinel that cannot be
+     * written is no trial: the build is not opened, so a build that ends the process is never opened without it.
+     */
+    private fun sentinel(t: Target, stage: String?) {
+        val written = try { UpdateRecord.edit(updateFile, t.build) { it.copy(sentinel = stage) } } catch (e: Exception) { throw UpdateOutcomes.NotNow("storage", e) }
+        if (written == null) throw UpdateOutcomes.NotNow("no_record")
+    }
+
+    /** Contract 44.4 and 44.5 item 2: the update's state left by an earlier process is read once a process, before any other
+     *  work of the update ([updateStart]). */
+    private val updateStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /**
+     * Contract 44.4 "Failed" item 1 and 44.5 item 2, once a process before any other work of the update [t]: a sentinel
+     * found set is a death of its trial at the sentinel's stage, counted (persisted), then classified: the second is
+     * failed (`trial:<stage>:crash`, or `oom_kill` where the platform says the process ended for memory), the first not
+     * now with its hold. A window found open was cut by the process's end after the Core took the update's lease: not now,
+     * held, nothing counted. Either way the build in use's kept lease goes back into the Core, with no network.
+     */
+    private fun updateStart(t: Target) {
+        if (!updateStarted.compareAndSet(false, true)) return
+        // a sentinel or a window flag that a trial or a window still running in this process wrote (another
+        // Client of the storage) is no death
+        leases?.dir?.let { d -> if (ai.quranlab.tajweedformer.core.UpdateWindows.live(d)) return }
+        val r = updateRecord()?.takeIf { it.build == t.build && !it.refused } ?: return
+        val stage = r.sentinel
+        if (stage == null && !r.window) return
+        if (stage != null) {
+            val counted = try { UpdateRecord.edit(updateFile, t.build) { it.copy(sentinel = null, window = false, deaths = it.deaths + 1) } } catch (_: Exception) { null } ?: return
+            val deaths = counted.deaths
+            val why = if (try { platform.exitReason() } catch (_: Exception) { null } == "oom_kill") "oom_kill" else "crash"
+            trialEnded(t, stage, UpdateOutcomes.Died(why), afterLease = true, fresh = r.fresh, deaths = deaths)
+        } else {
+            trialEnded(t, UpdateOutcomes.INSTALL, UpdateOutcomes.Died("crash"), afterLease = true, fresh = r.fresh)
+        }
+        // the Core's saved state holds the update's lease: the build in use's goes back
+        val held = current()?.takeIf { it.build != t.build } ?: return
+        val manifest = try { File(dir(held), ModelManifest.FILE_NAME).readBytes() } catch (_: Exception) { return }
+        // the lease's bytes only; lease.json keeps the build in use's newest record and row
+        try { leases?.putBack(held.build, manifest) } catch (_: Exception) {}
+    }
+
+    /** 44.4: the signal of a fetch's failure (a file that did not verify: `checksum_mismatch`, `signature_invalid`; a
+     *  followed redirect), sent as the trial's outcome sends it. */
+    private fun sendSignal(t: Target, stage: String, e: Throwable, signal: String? = UpdateOutcomes.of(stage, e, false, false).signal) {
+        val k = signal ?: return
+        try { if (k == "model_redirected") cloud.report("update_failed", k, e, revision = t.build) else cloud.report(k, "update:$stage", e, revision = t.build) } catch (_: Exception) {}
+    }
+
+    /**
+     * Contract 44.4: the trial of [t] ended at [stage] with [e]; [afterLease]: the Core accepted its lease in it; [fresh]:
+     * its device forms were made by its own install step; [deaths]: for a death found with the sentinel set, the build's.
+     * Failed ([UpdateOutcomes]): refused, said once ([updateRefused]). Not now: no report; the signal of a fetch goes out;
+     * held when the outcome says; device forms refused when not fresh are removed (the next trial installs fresh ones,
+     * from a new download); the trial has ended, so its forms are fresh no more and its sentinel and window are clear.
+     */
+    private fun trialEnded(t: Target, stage: String, e: Throwable, afterLease: Boolean, fresh: Boolean, deaths: Int = 0): UpdateOutcomes.Outcome {
+        val o = UpdateOutcomes.of(stage, e, fresh, afterLease, deaths)
+        // the trial ended: what it installed is fresh no more (44.1)
+        leases?.dir?.let { ai.quranlab.tajweedformer.core.UpdateWindows.freshNoMore(it, t.build) }
+        if (o.failed) {
+            updateRefused(t, e, stage, o.reportCode!!)
+            return o
+        }
+        sendSignal(t, stage, e, o.signal)
+        if (o.dropDeviceForms) try { platform.deleteTree(File(dir(t), "device")) } catch (_: Exception) {}
+        val now = platform.cloud.clock()
+        editUpdate(t.build) { r ->
+            var n = r.copy(fresh = false, sentinel = null, window = false)
+            if (o.holdS > 0) n = n.copy(holdUntilMs = maxOf(UpdateRecord.live(r.holdUntilMs, now), now + o.holdS * 1000))
+            if (o.dropDeviceForms) n = n.copy(ready = false, prepared = false)
+            n
+        }
+        return o
+    }
+
+    /** A call that was ended (the app's cancel, the Client's close). */
+    private fun cancelled(e: Throwable): Boolean =
+        generateSequence(e) { it.cause }.take(8).any { it is InterruptedException || it is kotlinx.coroutines.CancellationException } ||
+            (e is TajweedError && ErrorCause.of(e).reason == "cancelled")
+
+    /**
+     * Contract 44.4 "Failed": the update [t] failed at [stage] ([code]: `trial:<stage>:<code>`): the failed-build record
+     * (the build, the stage, the code and the UTC day; never downloaded or tried again until the config names another
+     * build), its files in both forms and its kept lease go, and it is said once: one `update_failed` issue per build and
+     * install, the record saying when (`flags.issues: false` sends none). The current build stays current.
+     */
+    private fun updateRefused(t: Target, e: Throwable?, stage: String, code: String) {
+        val now = platform.cloud.clock()
+        var send = false
+        synchronized(AtomicFiles.lockFor(updateFile)) {
+            val r = updateRecord()?.takeIf { it.build == t.build } ?: UpdateRecord(t.build, t.modelId, t.version, namedFolder(t), false)
+            send = r.reportedAtMs == 0L
+            saveUpdate(r.copy(ready = false, prepared = false, refused = true, sentinel = null, window = false, fresh = false, failedStage = stage,
+                failedCode = code, failedDay = java.time.Instant.ofEpochMilli(now).toString().take(10), reportedAtMs = if (send) now else r.reportedAtMs))
+        }
+        settle(OwedDownload.UPDATE, null, job = true)
+        if (current()?.build != t.build) try { platform.deleteTree(dir(t)) } catch (_: Exception) {}
+        try { leases?.keepOnly(setOfNotNull(current()?.build)) } catch (_: Exception) {}
+        if (send) try { cloud.report("update_failed", code, e, revision = t.build) } catch (_: Exception) {}
+    }
+
+    /**
+     * Opens [t] (the current build, a first install, or with [trial] an update's trial, [trial]). [keep]: a build whose
+     * folder stays when older builds go (the update downloading beside the current build). [context]: the context whose
+     * files the current build opens with (never a download of the config's context first).
+     */
+    private fun openBuild(t: Target, trial: UpdateRecord? = null, keep: String? = null, context: String? = null): TajweedModel {
+        val store = store(t)
+        admit(store, t)
+        val folder = if (trial != null) trialFolder(store, t) else download(store, t, null, install = true, context = context)
+        val b = folder.protected!!
+        // the sample clips (0.6 MB, plain) come with the model when they can; a build or a network without them still opens
+        // (none in a trial, 44.3: it fetches nothing; the update's download brought those of the context it opens)
+        if (trial == null) try { store.fetch(ModelProfile.selfTest(folder.manifest, folder.defaultContext)) } catch (_: Exception) {}
+        // older builds of this model are no longer served to this app: their files go (SDK 4.1.0: an update's, only once
+        // its trial opened; the update downloading beside the current build stays)
+        if (trial == null) dropOtherBuilds(t, keep)
         // SPEC 17.1: the recited count's index (the build's `recited` file) once it is on the device; fetched after a
         // session ran, installed before the model opens (the Core installs nothing while a model is open)
-        prepareRecited(store, b)
+        // (a trial at the app's open installs it from the downloaded copy, with no request: its Model becomes the app's)
+        if (trial == null) prepareRecited(store, b) else if (trialNow?.atOpen == true) prepareRecited(store, b, fetch = false)
         // R3: the reference data (small) comes with the model, installed before it opens; R2: an accelerator program
-        // downloaded in the background since the last open is installed now
-        prepareReference(store, b)
-        prepareAccelerator(store, b, folder.defaultContext)
+        // downloaded in the background since the last open is installed now (none of it in a trial, 44.3: it fetches
+        // nothing; the next open does it)
+        if (trial == null) {
+            prepareReference(store, b)
+            prepareAccelerator(store, b, folder.defaultContext)
+        } else if (trialNow?.atOpen == true) {
+            // its Model becomes the app's: the reference data the update's download brought is installed, no request
+            prepareReference(store, b, fetch = false)
+        }
         val host = ModelHost(
             store = store, verifier = store.verifier, engine = platform.engine, soc = platform.soc, warmRate = platform.warmRate,
             microphone = { platform.microphone }, configContext = { cloud.inferenceContext },
             ensureContext = { ctx -> ensureContext(store, b, ctx) },
             takeStarted = { s -> recited.takeStarted(s) },
+            takeStarting = { takeStarting() },
             takeEnded = { s, finished ->
                 recited.takeEnded(s, finished)
                 if (finished) sessionRan()
@@ -1301,10 +2145,19 @@ public class TajweedClient internal constructor(
                 // the files of a Model that was open at a refusal go once it is closed
                 if (removalOwed.exists()) removeModelsForStop()
             },
+            // SDK 4.1.0: the pack the signed config in force names, and the stored packs
+            packs = referencePacks,
+            referencePack = { ReferencePackSpec.of(cloud.currentConfig?.raw?.get("reference")) },
         )
+        if (trial != null) {
+            trialAt(UpdateOutcomes.OPEN)
+            sentinel(t, UpdateOutcomes.OPEN)
+        }
         val m = try {
             TajweedModel.of(folder, host)
         } catch (e: TajweedError) {
+            // SDK 4.1.0: an update's trial that meets another Client's model in the Core is not the build's fault
+            if (trial != null && (e.code == "session_open" || ErrorCause.of(e).errorCode == "busy")) throw UpdateOutcomes.NotNow("take_running", e)
             // contract 24.3: the engine opening the model (a file it found damaged is the build's check, `verify`)
             val oom = generateSequence<Throwable>(e) { it.cause }.take(8).any { it is OutOfMemoryError }
             throw when (e) {
@@ -1316,18 +2169,102 @@ public class TajweedClient internal constructor(
                 else -> e.at("model_open", if (oom) "memory" else "engine")
             }
         }
-        // Gate C (SDK 4.0.1): from here the Model is open in the Core, which opens one at a time; a step after it that
+        // SDK 4.0.1: from here the Model is open in the Core, which opens one at a time; a step after it that
         // fails closes it before the failure goes on, so no later open of this Client meets QLC_E_BUSY
         try {
-            // the index is loaded where it is used (a counted take's end, a take a kill cut short), not at the open
-            prepareRecitedIndex(b)
+            // SDK 4.1.0: the trial's last step, one chunk through the engine
+            if (trial != null) {
+                trialAt(UpdateOutcomes.WARM)
+                sentinel(t, UpdateOutcomes.WARM)
+                m.warmChunk()
+                sentinel(t, null)
+            }
+            // the recited index is loaded at the open, at most once per open (a load that failed is tried again at a counted
+            // take's end or at the recovery of a take a kill cut short)
+            if (trial == null) prepareRecitedIndex(b)
             // the accelerator's program for the next open, when the lease allows it (in the background, any network)
-            fetchAccelerator(store, b, m.contextInForce() ?: folder.defaultContext, m)
+            if (trial == null) fetchAccelerator(store, b, m.contextInForce() ?: folder.defaultContext, m)
+            // the trial passed: the update is the current build, the last step (nothing after it can fail it)
+            if (trial != null) {
+                becameCurrent(t, folder.manifest)
+                onSwitched?.invoke()
+            }
+            // its Model is the app's when the trial ran at the app's open: the count's index is the new build's
+            if (trial != null && trialNow?.atOpen == true) try { prepareRecitedIndex(b) } catch (_: Throwable) {}
         } catch (t: Throwable) {
             try { m.close() } catch (_: Exception) {}
             throw t
         }
         return m
+    }
+
+    /** The build folders of [t]'s model but [t]'s own and [keep]'s go (the build current.json names is [t]). */
+    private fun dropOtherBuilds(t: Target, keep: String?) {
+        try {
+            dir(t).parentFile?.listFiles { f -> f.isDirectory && f != dir(t) && (keep == null || f.name != safe(keep)) }?.forEach { platform.deleteTree(it) }
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * SDK 4.1.0: the update [t] passed its trial (its files verified and installed, its lease, its open, one warm chunk): it
+     * is the current build now. current.json names it (written in one step and read back), and only then every other
+     * build's folder goes (the build it replaces was closed before the trial), and the update's record and its owed entry.
+     */
+    private fun becameCurrent(t: Target, m: ModelManifest) {
+        val before = current()
+        // 44.2 item 3: nothing of the build in use goes before current.json names the new build, read
+        // back; a record that cannot be written or confirmed leaves the build in use as it was: not now
+        if (!writeCurrent(t, m)) throw UpdateOutcomes.NotNow("storage", java.io.IOException("current.json could not be written or confirmed"))
+        trialNow?.switched = true
+        dropOtherBuilds(t, null)
+        if (before != null && before.build != t.build) try { platform.deleteTree(dir(before)) } catch (_: Exception) {}
+        try { updateFile.delete() } catch (_: Exception) {}
+        settle(OwedDownload.UPDATE, null, job = true)
+        // lease.json names the new build from the switch on (the trial left it the old build's)
+        try { leases?.adopt(m.build) } catch (_: Exception) {}
+        try { leases?.keepOnly(setOf(m.build)) } catch (_: Exception) {}
+        cloud.reportModel = m.version to m.build
+    }
+
+    /**
+     * SDK 4.1.0: the files of an update for its trial, its kept lease in the Core already ([trial]): every file of the CPU
+     * set installed by the Core, with no request. A busy Core ([InstallNotNow]) is not now with no
+     * hold; a file the Core refuses is the build's own fault only on device forms this step made ([UpdateOutcomes]).
+     */
+    private fun trialFolder(store: ModelStore, t: Target): ModelFolder {
+        trialAt(UpdateOutcomes.INSTALL)
+        val m = manifest(store, t)
+        val b = protectedBuild(store, m)
+        val ctx = firstContext(m)
+        // 44.1: a refusal at this install step is of a form it makes (fresh); at the open and
+        // the warm chunk the forms are fresh only when this process installed every one of them since the build's last
+        // trial ended (in memory: a restart, or a window a take ended, leaves none fresh), the Core naming no file
+        val cpu = ModelProfile.cpu(m, ctx).filter { it.encoding == ModelManifest.Encoding.QLE1 }
+        val todo = cpu.filter { !b.installed(it) }
+        trialFresh = todo.isNotEmpty()
+        // one file at a time, so an app's open ends the trial between two
+        val tr = trialNow
+        val folder = store.ensureCpu(b, ctx, tr?.cancel ?: backgroundCancel, null, install = false)
+        for (e in ModelProfile.cpu(m, ctx)) {
+            onTrialInstall?.invoke(e.path)
+            if (tr?.isStopped == true) throw UpdateOutcomes.NotNow("take_started")
+            b.install(listOf(e), { store.downloader.isInPlace(it) }, { store.downloader.local(it) })
+        }
+        val dir = leases?.dir
+        if (dir != null) {
+            todo.forEach { ai.quranlab.tajweedformer.core.UpdateWindows.madeFresh(dir, t.build, it.path) }
+            trialFresh = ai.quranlab.tajweedformer.core.UpdateWindows.allFresh(dir, t.build, cpu.map { it.path })
+        } else {
+            trialFresh = false
+        }
+        return folder
+    }
+
+    /** Two folders are the same build folder: the same path on the `models` hosts (28.4: the host may be another one). */
+    private fun samePath(a: String, b: String): Boolean {
+        fun path(u: String) = try { java.net.URI(u).path ?: u } catch (_: Exception) { u }
+        return path(a).trimEnd('/') == path(b).trimEnd('/')
     }
 
     /**
@@ -1343,14 +2280,41 @@ public class TajweedClient internal constructor(
         if (missing.isNotEmpty()) owe(OwedDownload(OwedDownload.CONTEXT, b.manifest.build, current()?.modelId, ctx, OwedDownload.APP,
             store.filesBase.ifEmpty { null }, confirmed = true))
         return try {
-            store.ensureCpu(b, ctx, backgroundCancel, { p -> if (p.bytes > 0) got = true }).also {
-                if (missing.isNotEmpty()) settle(OwedDownload.CONTEXT, ctx, job = true)
+            val f = try {
+                store.ensureCpu(b, ctx, backgroundCancel, { p -> if (p.bytes > 0) got = true })
+            } catch (n: InstallNotNow) {
+                // SDK 4.1.0 (install while open = not now): the model this Session's engine replaces is still closing in
+                // the Core (its close waits for a call running on it); its files are here, and they are installed at the
+                // end of it. 4.0.5 failed the Session with engine_failed (busy)
+                installWhenFree(store, b, ctx, backgroundCancel)
             }
+            f.also { if (missing.isNotEmpty()) settle(OwedDownload.CONTEXT, ctx, job = true) }
         } catch (e: RecognizerException.DownloadFailed) {
             throw when {
                 e.cause is NetworkNotPermitted -> RecognizerException.NetworkNotPermitted(e)
                 else -> specific(e, if (got || missing.any { store.downloader.begun(it) }) "partial" else "none", missing.sumOf { it.size + it.localSize })
             }
+        }
+    }
+
+    /**
+     * SDK 4.1.0 (install while open = not now): the CPU set of [ctx] installed by the Core once no model is open in it. The
+     * Core installs nothing while a model is open (one whose close waits for a call still running on it, or another
+     * Client's model closing), so the install waits for that model's end (at most [INSTALL_WAIT_MS], seconds) and then
+     * goes on: the call does not fail for it, and nothing is counted as a failed download. Only the call's
+     * cancel or the Client's close end it early (`download_failed`, `cancelled`, as any download that was ended); a model
+     * still open after the whole wait is the Core's refusal, as 4.0.5 gave it.
+     */
+    private fun installWhenFree(store: ModelStore, b: ProtectedBuild, ctx: String, cancel: Cancellation): ModelFolder {
+        val l = coreLeases()
+        l.core()?.let { c -> l.awaitNoModels(c, INSTALL_WAIT_MS) { cancel.isCancelled || closed } }
+        if (cancel.isCancelled || closed || Thread.currentThread().isInterrupted) {
+            throw RecognizerException.DownloadFailed("install", "the call was ended while a model was open in the Core").at("download", "cancelled")
+        }
+        return try {
+            store.ensureCpu(b, ctx, cancel, null, install = true)
+        } catch (n: InstallNotNow) {
+            throw (n.cause as? ai.quranlab.tajweedformer.core.CoreException)?.toError() ?: RecognizerException.EngineFailed(n.message ?: "busy", n)
         }
     }
 
@@ -1595,12 +2559,12 @@ public class TajweedClient internal constructor(
     }
 
     /** The build's reference data (R3: role `reference`, about 1 MB) downloaded and installed with the model. */
-    private fun prepareReference(store: ModelStore, b: ProtectedBuild) {
+    private fun prepareReference(store: ModelStore, b: ProtectedBuild, fetch: Boolean = true) {
         val files = ModelProfile.reference(b.manifest).filter { it.encoding == ModelManifest.Encoding.QLE1 && !b.installed(it) }
         if (files.isEmpty()) return
         // any network; with none at all the fetch is left for the next open, and what is on the device is installed.
         // SDK 4.0.5: owed from its first request until it is installed
-        if (files.any { !store.downloader.isInPlace(it) } && !offline()) {
+        if (fetch && files.any { !store.downloader.isInPlace(it) } && !offline()) {
             owe(OwedDownload(OwedDownload.REFERENCE, b.manifest.build, current()?.modelId, null, OwedDownload.APP, store.filesBase.ifEmpty { null }, confirmed = true))
             try { store.fetch(files, backgroundCancel) } catch (_: Exception) {}
         }
@@ -1641,10 +2605,10 @@ public class TajweedClient internal constructor(
     private fun offline(): Boolean = connection() == "none"
 
     /** The index file of [b] (role `recited`) installed by the Core when its CDN form is here and no model is open. */
-    private fun prepareRecited(store: ModelStore, b: ProtectedBuild) {
+    private fun prepareRecited(store: ModelStore, b: ProtectedBuild, fetch: Boolean = true) {
         if (!recitedWanted()) return
         val e = b.manifest.files.firstOrNull { it.role in RECITED_ROLES && it.forPlatform(SdkInfo.PLATFORM) } ?: return
-        if (!b.installed(e) && sessionRanFile.exists() && !store.downloader.isInPlace(e) && !offline()) {
+        if (fetch && !b.installed(e) && sessionRanFile.exists() && !store.downloader.isInPlace(e) && !offline()) {
             try { store.fetch(listOf(e), backgroundCancel) } catch (_: Exception) {}
         }
         try {
@@ -1653,7 +2617,7 @@ public class TajweedClient internal constructor(
         }
     }
 
-    /** The recited index of the last model open's build, loaded into the Core at its first use (Stage B, 11-18). */
+    /** The recited index of the last model open's build, loaded into the Core at that open. */
     private val recitedIndex = ai.quranlab.tajweedformer.cloud.RecitedIndexLoader<ProtectedBuild> { b ->
         val c = b.core()
         b.roots(c)
@@ -1663,9 +2627,9 @@ public class TajweedClient internal constructor(
     /**
      * The recited count's index, loaded at the model's open (qlc_recited_index: the 1.3 MB index decrypted into memory
      * and held by the Core; only qlc_recited_finish reads it, at a counted take's end and at the recovery of a take a
-     * kill cut short). Stage B tried loading it at its first use instead (dd76453): open and first result were 0.2 s
+     * kill cut short). Loading it at its first use instead was tried: open and first result were 0.2 s
      * faster on the Alcatel 1, but the load then came after a take, near the process's peak, and peak RSS rose to
-     * +2.59 MB against 3.1.6 (Quran Lab's line is +2 MB; at the open it is +0.68 MB), and the first counted take's
+     * +2.59 MB against 3.1.6 (the budget is +2 MB; at the open it is +0.68 MB), and the first counted take's
      * `finish()` took 459 ms instead of 254. So it is loaded here again; a load that failed is tried again at the
      * next use ([ensureRecitedIndex]).
      */
@@ -1731,6 +2695,18 @@ public class TajweedClient internal constructor(
         /** The Core's tick while a take runs (17.6: the journal at most 10 s behind). */
         private const val CORE_TICK_MS = 10_000L
 
+        /** SDK 4.1.0: how long an install waits for the model open in the Core to end ([installWhenFree]): seconds (unbounded,
+         *  a take's 20 minutes held a Session's start that long), then the Core's refusal as before. */
+        internal const val INSTALL_WAIT_MS = 5_000L
+
+        /** Contract 44.7 items 2 and 3: the longest a take that starts waits for an update's window to put the build in
+         *  use's lease back (one file's install and a local accept; the bound 18.4.7.1 puts on an open's wait). */
+        internal const val TAKE_WAIT_MS = 10_000L
+
+        /** How long the build in use's lease must still run at the Core's clock for an update's window to
+         *  take it out of the Core (a window lasts a lease request and an install). */
+        internal const val WINDOW_MARGIN_MS = 3_600_000L
+
     }
 }
 
@@ -1766,7 +2742,7 @@ public class TajweedAnalytics internal constructor(private val client: TajweedCl
 }
 
 /**
- * Gate C (2026-11-20, SDK 4.0.1): a model that was opened is never dropped. [open] runs on the IO dispatcher, where the
+ * SDK 4.0.1: a model that was opened is never dropped. [open] runs on the IO dispatcher, where the
  * caller's cancel interrupts it; what it opened is handed to [keep] in the caller's coroutine. When the caller is
  * cancelled while the open runs (the Core's open does not stop for an interrupt and completes, and `withContext` then
  * throws the cancel instead of returning the model), or [keep] throws, the opened model is closed here: dropped, it

@@ -10,8 +10,10 @@ internal class CoreException(val status: Int, val detail: Int, val call: String)
     RuntimeException("$call: ${Core.statusName(status)}${Core.detailName(status, detail)?.let { " ($it)" } ?: if (detail != 0) " (detail $detail)" else ""}") {
     override fun fillInStackTrace(): Throwable = this
 
-    /** The SDK's error for this failure (the catalogue's codes). */
-    fun toError(): TajweedError = when (status) {
+    /** The SDK's error for this failure (the catalogue's codes), the status and detail kept with it ([TajweedError.core40]). */
+    fun toError(): TajweedError = errorOf().also { it.core40 = status to detail }
+
+    private fun errorOf(): TajweedError = when (status) {
         Core.E_NEEDS_CONNECTION -> RecognizerException.NeedsConnection(this)
         Core.E_STOPPED -> RecognizerException.NeedsConnection(this)
         Core.E_STORAGE -> RecognizerException.StorageFailed("the model's files: $message")
@@ -36,6 +38,7 @@ internal class CoreException(val status: Int, val detail: Int, val call: String)
         val (reason, code) = openCause(status) ?: return toError()
         return RecognizerException.EngineFailed(message ?: "", this)
             .at(ai.quranlab.tajweedformer.cloud.ErrorCause("model_open", reason, errorName = REPORT_NAME, errorCode = code))
+            .also { it.core40 = status to detail }
     }
 
     companion object {
@@ -154,7 +157,27 @@ internal data class RecitedTotals(val day: Long, val takes: Int, val ayahs: Int,
  * Files: the Core's own (the state blob, the recited journal) in [coreDir]; a model build's in the three folders
  * [roots] names (plain files, the downloaded CDN forms, the device forms the Core writes at install).
  */
-internal class Core private constructor(handle: Long, val key: AgreementKey, private val host: CoreHost) : AutoCloseable {
+/**
+ * The calls of the Core's recited journal (qlc_recited_*, R5) that the SDK's count makes ([ai.quranlab.tajweedformer.cloud.RecitedCount]):
+ * [Core]'s, and a test's stand-in (SDK 4.1.0: which take is searched, and which is closed with no search).
+ */
+internal interface RecitedJournal {
+    /** True when [take] was finished before (it counts once). */
+    fun recitedBegin(take: Long): Boolean
+
+    /** The id of a take left open (a kill), or null. */
+    fun recitedOpen(): Long?
+
+    fun recitedFinish(take: Long, flags: Int): RecitedResult
+
+    /** The finished takes the journal remembers (the last 64), oldest first: id and result (R5). */
+    fun recitedDone(): List<Pair<Long, RecitedResult>>
+
+    /** Marks a finished take as counted by the SDK (its report sent), so a restart never counts it again. */
+    fun recitedReported(take: Long): Boolean
+}
+
+internal class Core private constructor(handle: Long, val key: AgreementKey, private val host: CoreHost) : AutoCloseable, RecitedJournal {
     @Volatile private var h = handle
 
     /**
@@ -198,6 +221,21 @@ internal class Core private constructor(handle: Long, val key: AgreementKey, pri
         val t = LongArray(2)
         check(x, "qlc_lease_accept", CoreNative.leaseAccept(x, lease, manifest, build, t))
         t[0] to t[1]
+    }
+
+    /**
+     * Spec fix 17 (18.4.7.4, contract 44.8): the lease answer's signed `time`, handed to the Core before
+     * [leaseAccept] of the same answer, so the lease is judged at the server's time (a time that answers the Core's own
+     * ask sets its clock, forwards or backwards; any other verified time only moves it forward). True when the Core took
+     * it; false when this Core has no `qlc_lease_time` (a Core before spec fix 17 is handed nothing) or refused it (a
+     * `QLC_D_TIME_*` detail: nothing changed). Never an error: the answer goes on either way.
+     */
+    fun leaseTime(time: String): Boolean = try {
+        gated("qlc_lease_time") { x -> CoreNative.leaseTime(x, time, IntArray(1)) == OK }
+    } catch (_: Exception) {
+        false
+    } catch (_: LinkageError) {
+        false
     }
 
     /** A refusal body of the lease route: true when the Core verified it as a signed stop (the lease is gone and the
@@ -248,14 +286,14 @@ internal class Core private constructor(handle: Long, val key: AgreementKey, pri
         gated("qlc_recited_index") { x -> check(x, "qlc_recited_index", CoreNative.recitedIndex(x, manifest)) }
 
     /** True when [take] was finished before (it counts once). */
-    fun recitedBegin(take: Long): Boolean = gated("qlc_recited_begin") { x ->
+    override fun recitedBegin(take: Long): Boolean = gated("qlc_recited_begin") { x ->
         val r = CoreNative.recitedBegin(x, take)
         check(x, "qlc_recited_begin", r)
         r == 1
     }
 
     /** The id of a take left open (a kill), or null. */
-    fun recitedOpen(): Long? = gated("qlc_recited_open") { x ->
+    override fun recitedOpen(): Long? = gated("qlc_recited_open") { x ->
         val o = LongArray(1)
         val r = CoreNative.recitedOpen(x, o)
         check(x, "qlc_recited_open", r)
@@ -268,14 +306,14 @@ internal class Core private constructor(handle: Long, val key: AgreementKey, pri
     fun recitedFeed(units: IntArray) =
         gated("qlc_recited_feed") { x -> check(x, "qlc_recited_feed", CoreNative.recitedFeed(x, units, units.size)) }
 
-    fun recitedFinish(take: Long, flags: Int): RecitedResult = gated("qlc_recited_finish") { x ->
+    override fun recitedFinish(take: Long, flags: Int): RecitedResult = gated("qlc_recited_finish") { x ->
         val o = IntArray(9)
         check(x, "qlc_recited_finish", CoreNative.recitedFinish(x, take, flags, o))
         RecitedResult.of(o)
     }
 
     /** The finished takes the journal remembers (the last 64), oldest first: id and result (R5). */
-    fun recitedDone(): List<Pair<Long, RecitedResult>> = gated("qlc_recited_done") { x ->
+    override fun recitedDone(): List<Pair<Long, RecitedResult>> = gated("qlc_recited_done") { x ->
         val id = LongArray(1)
         val o = IntArray(9)
         val n = CoreNative.recitedDone(x, -1, id, o)
@@ -286,7 +324,7 @@ internal class Core private constructor(handle: Long, val key: AgreementKey, pri
     }
 
     /** Marks a finished take as counted by the SDK (its report sent), so a restart never counts it again. */
-    fun recitedReported(take: Long): Boolean = gated("qlc_recited_reported") { x -> CoreNative.recitedReported(x, take) == OK }
+    override fun recitedReported(take: Long): Boolean = gated("qlc_recited_reported") { x -> CoreNative.recitedReported(x, take) == OK }
 
     // ---- R10: the learner days, in the recited journal (committed with it: a kill leaves the last state) ----
     fun daysMark(utcDay: Long, localDay: Long) = gated("qlc_days_mark") { x -> check(x, "qlc_days_mark", CoreNative.daysMark(x, utcDay, localDay)) }
@@ -379,6 +417,16 @@ internal class Core private constructor(handle: Long, val key: AgreementKey, pri
 
         /** qlc_detail's codes by name (qlcore.h QLC_D_*): after E_LEASE, E_FILE, and E_ENGINE from qlc_accel_prepare. */
         const val D_LEASE_EXPIRED = 8
+        /** SDK 4.1.0: the lease the Core holds is for another key id than the build being opened (QLC_D_LEASE_KEY_ID):
+         *  another build's lease took its place (as when an update leased its new build while the old one was open). */
+        const val D_LEASE_KEY_ID = 6
+        /** SDK 4.1.0: the same for another model or version (QLC_D_LEASE_MODEL) and another build (QLC_D_LEASE_BUILD): the
+         *  Core checks the key id, then the model and version, then the build (quranlab-core lease.c). */
+        const val D_LEASE_MODEL = 7
+        const val D_LEASE_BUILD = 5
+
+        /** SDK 4.1.0: the details of a lease that is another build's ([ProtectedBuild.withOwnLease]). */
+        val D_LEASE_OTHER_BUILD = setOf(D_LEASE_BUILD, D_LEASE_KEY_ID, D_LEASE_MODEL)
         const val D_LEASE_NO_ACCEL = 33
         const val D_FILE_PLAIN_SHA256 = 15
         const val D_ACCEL_RUNTIME = 1

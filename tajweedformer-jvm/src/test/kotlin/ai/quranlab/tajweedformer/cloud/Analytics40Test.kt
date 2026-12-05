@@ -184,6 +184,23 @@ class Analytics40Test : ai.quranlab.tajweedformer.OpenChecked() {
         }
     }
 
+    /** A Client that another Client of the storage replaced detaches its counts: it seals none of them after that (the
+     *  Client that replaced it seals them), so no day is sealed twice. */
+    @Test
+    fun aDetachedTelemetrySealsNothing() {
+        val root = temp()
+        val t = Telemetry(File(root, "telemetry")) { now }
+        t.zone = java.time.ZoneOffset.UTC
+        t.sessionStart(TajweedObserver.SessionStart("4.1.0", "c16_l64", "cpu"))
+        t.sessionEnd(TajweedObserver.SessionEnd(5.0, completed = true, audioMs = 5_000, speechFrames = 100))
+        t.flushToDisk()
+        t.detach()
+        assertEquals("nothing sealed", 0, t.seal(ctx))
+        assertFalse(t.sealHosts(ctx))
+        val next = Telemetry(File(root, "telemetry")) { now }
+        assertEquals("the day is sealed once, by the Client that took over", 1, next.seal(ctx))
+    }
+
     @Test
     fun theLearnersDaysAreSentOnceADay() {
         val root = temp()
@@ -230,5 +247,58 @@ class Analytics40Test : ai.quranlab.tajweedformer.OpenChecked() {
         t.lease(null)
         t.lease("refused")
         assertEquals(mapOf("ok" to 1.0, "failed" to mapOf("refused" to 1.0)), body(t)["lease"])
+    }
+
+    /**
+     * SDK 4.1.0 (ANALYTICS_40 22.7.5): `ayah_counts` is kept with the day's other counters, in the same file and the same
+     * write as `ayahs`: a process that ends after a take sends its per-ayah counts from the next one, once, and a
+     * measured range that is no range of the table counts as nothing found (22.7.2 item 4), the app's report used.
+     */
+    @Test
+    fun thePerAyahCountsAreKeptWithTheDayAndSentOnce() {
+        val root = temp()
+        var t = Telemetry(File(root, "telemetry")) { now }
+        assertTrue(t.recordTake(TakeRecord(1, day0, null, found = true, surah = 2, first = 255, last = 257)))
+        assertTrue(t.recordTake(TakeRecord(2, day0, null, found = true, surah = 2, first = 256, last = 256, ties = 1)))
+        assertTrue(t.recordTake(TakeRecord(3, day0, RecitedReport(1, 6, 7), found = true, surah = 1, first = 6, last = 8)))
+        t.flushToDisk()
+        // a new process of the install
+        t = Telemetry(File(root, "telemetry")) { now }
+        val b = body(t)
+        assertEquals(mapOf("2:255" to 1.0, "2:256" to 2.0, "2:257" to 1.0), b["ayah_counts"])
+        assertEquals(4.0, b["ayahs"])
+        assertEquals(2.0, b["app_ayahs"])
+        assertNull(b["ayah_counts_dropped"])
+        assertFalse("never listed in `reported`", (b["reported"] as List<*>).contains("ayah_counts"))
+        assertEquals(1, t.seal(ctx))
+        val sent = Json.parse(t.pendingReports().single().readText()) as Map<*, *>
+        assertEquals(b["ayah_counts"], sent["ayah_counts"])
+        // the next delta of the day starts again from nothing
+        assertTrue(t.recordTake(TakeRecord(4, day0, null, found = true, surah = 114, first = 6, last = 6)))
+        assertEquals(mapOf("114:6" to 1.0), body(t)["ayah_counts"])
+    }
+
+    /**
+     * 22.7.3: a day's delta with every ayah of the mushaf counted (one of them 10,000,000 times, past the wire's cap)
+     * keeps the 2,000 largest counts, equal ones in mushaf order, says it dropped 4,236 ayahs, and its whole body stays
+     * within the 65,536 bytes the server takes from an SDK 4.
+     */
+    @Test
+    fun aDayOfTheWholeMushafFitsTheBody() {
+        val a = DayAggregate()
+        for (s in 1..114) for (ay in 1..ai.quranlab.tajweedformer.Quran.AYAHS[s - 1]) a.ayahCounts[s * 1000 + ay] = 10_000_000
+        a.ayahCounts[114006] = 12_000_000
+        a.ayahs = 6_236
+        val bytes = TelemetryPayload.build("2026-12-04", a, ctx, "0".repeat(32))!!
+        assertTrue("${bytes.size} bytes", bytes.size <= TelemetryPayload.MAX_BYTES)
+        val b = Json.parse(String(bytes, Charsets.UTF_8)) as Map<*, *>
+        val counts = b["ayah_counts"] as Map<*, *>
+        assertEquals(2_000, counts.size)
+        assertEquals(4_236.0, b["ayah_counts_dropped"])
+        assertEquals(10_000_000.0, counts["114:6"])
+        // the largest first, then equal counts in mushaf order: 114:6, then the first 1,999 ayahs of the mushaf
+        assertTrue(counts.containsKey("1:1") && counts.containsKey("114:6"))
+        assertFalse(counts.containsKey("114:5"))
+        assertNull(StubQlab.ayahCountsProblem(b as Map<String, Any?>))
     }
 }

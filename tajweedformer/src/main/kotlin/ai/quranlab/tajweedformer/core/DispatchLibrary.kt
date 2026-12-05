@@ -15,7 +15,7 @@ import java.util.zip.ZipFile
  * `packaging { jniLibs { useLegacyPackaging = true } }` (or `android:extractNativeLibs="true"`): LiteRT reads that folder
  * as a folder of files. Under the Android Gradle plugin's default packaging (libraries stored uncompressed in the APK,
  * `extractNativeLibs` false, the default for every app on this SDK's minSdk) the folder is empty, so the program
- * compiles without its dispatch and fails at its first run (a device lab, Pixel 10, 11-18).
+ * compiles without its dispatch and fails at its first run (as on a Pixel 10).
  *
  * So the SDK resolves the folder itself, in this order:
  * 1. the app's `nativeLibraryDir` when it holds the SoC's dispatch library as a file and no other dispatch library
@@ -56,7 +56,7 @@ internal object DispatchLibrary {
 
     /**
      * Why the app cannot run an NPU program, when it ships no LiteRT runtime, else null. LiteRT is not a dependency of
-     * the AAR (Stage B, 11-18: at 4.0's launch no NPU program is served, and LiteRT 2.2.0's two libraries share one
+     * the AAR (at 4.0's launch no NPU program is served, and LiteRT 2.2.0's two libraries share one
      * namespace, which the Android Gradle plugin 9 refuses without `android.uniquePackageNames=false`); an app that wants
      * the NPU adds `com.google.ai.edge.litert:litert` 2.2.0 or later itself. Without it the Core's `dlopen` of
      * [RUNTIME] would fail only after the program was downloaded and decrypted, so the SDK looks first, where the

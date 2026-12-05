@@ -8,7 +8,7 @@ import java.io.File
 import java.lang.reflect.Modifier
 
 /**
- * SDK 4.0 (Quran Lab's decision of 11-16): anonymous analytics are always on. No public API of the SDK turns them off:
+ * SDK 4.0: anonymous analytics are always on. No public API of the SDK turns them off:
  * the option of 3.x (`TajweedClientOptions.analytics`, `TajweedClientOptions.Analytics`) is removed, and nothing in the
  * public surface (the classes, their members, every public declaration docs/api.md lists) offers a switch. Quran Lab's
  * signed config (`flags.analytics`) stays the only switch: `CloudTest.theServersSwitchIsTheOnlyOffSwitchAndDropsEverything`.

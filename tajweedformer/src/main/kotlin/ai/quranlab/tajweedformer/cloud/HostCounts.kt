@@ -20,19 +20,19 @@ internal object PerHostCounts {
 
     /**
      * SDK 4.0.5: 35.9's five fields (`probes`, `would_probe`, `gain`, `wasted`, `arms`) in each entry. The body is a closed
-     * object, so they are held (counted and kept, never sent) until qlab-api's deploy that takes them is confirmed.
+     * object, so they are held (counted and kept, never sent) until the server is confirmed to take them.
      */
     @Volatile @JvmField var sendSplit: Boolean = false
 
     /**
      * Contract 34.9.1 (SDK 4.0.4's fields, in Android from 4.0.5): `fail`, `proto` and `day_first` in each entry. On: the
-     * server has taken them since 2026-11-23 (qlab-api `steering.js`).
+     * server takes them.
      */
     @Volatile @JvmField var sendFailProto: Boolean = true
 
     /**
-     * Contract 34.9.7 (SDK 4.0.4's fields, in Android from 4.0.5): `moves` and `outcome` in each entry. On: qlab-api
-     * takes them since its 4757fd5 (dl-moves-404 merged; live 2026-11-23). Off: counted and kept, never sent.
+     * Contract 34.9.7 (SDK 4.0.4's fields, in Android from 4.0.5): `moves` and `outcome` in each entry. On: the server
+     * takes them. Off: counted and kept, never sent.
      */
     @Volatile @JvmField var sendMoves: Boolean = true
 

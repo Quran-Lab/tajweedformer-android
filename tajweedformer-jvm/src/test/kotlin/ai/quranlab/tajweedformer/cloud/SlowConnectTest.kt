@@ -420,6 +420,43 @@ class SlowConnectTest : ai.quranlab.tajweedformer.OpenChecked() {
             b.close()
         }
     }
+
+    /**
+     * SDK 4.1.0 (a developer's crash report on 4.0.5): the first host's connect thread starts in [HedgedConnects]'s
+     * constructor, and a connect that ends before the constructor has run on (a fast network, a slow phone) took the
+     * attempts' lock before the field was set: a NullPointerException on a daemon thread, which ends an Android app.
+     * Here the constructor waits for that thread ([HedgedConnects.startedForTests]), the worst order every time: the
+     * connect ends in the constructor, nothing is thrown on any thread, and the request is carried on that host.
+     */
+    @Test
+    fun aConnectThatEndsDuringTheConstructionThrowsNothing() {
+        val thrown = java.util.Collections.synchronizedList(ArrayList<Throwable>())
+        val before = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e -> if (t.name == "tajweedformer-connect-race") thrown += e else before?.uncaughtException(t, e) }
+        HedgedConnects.startedForTests = { t -> t.join(5_000) }
+        try {
+            val host = HostNames.API[0]
+            val connected = AtomicInteger()
+            // a connection that is made at once: connect() returns, nothing reaches the network
+            val conn = object : java.net.HttpURLConnection(java.net.URI("https://$host/v1/config").toURL()) {
+                override fun connect() { connected.incrementAndGet() }
+                override fun disconnect() {}
+                override fun usingProxy() = false
+            }
+            val plan = HedgePlan(listOf(host), SlowConnect.hedgeMs, SlowConnect.budgetMs)
+            HedgedConnects(plan, { _ -> Preconnected.of("https://$host/v1/config", "GET", emptyMap(), conn) }, abort = null).use { race ->
+                assertEquals("the connect ran in the constructor", 1, connected.get())
+                assertTrue("nothing thrown on a connect thread: $thrown", thrown.isEmpty())
+                val step = race.next()
+                assertTrue("the request is carried on the host: $step", step is HedgedConnects.Step.Carry)
+                assertEquals(host, (step as HedgedConnects.Step.Carry).host)
+            }
+            assertTrue("nothing thrown on a connect thread: $thrown", thrown.isEmpty())
+        } finally {
+            HedgedConnects.startedForTests = null
+            Thread.setDefaultUncaughtExceptionHandler(before)
+        }
+    }
 }
 
 // ------------------------------------------------------------------ stand-ins (SlowConnectTest, SlowConnectCoreTest)

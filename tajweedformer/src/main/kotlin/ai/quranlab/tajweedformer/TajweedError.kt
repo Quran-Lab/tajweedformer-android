@@ -45,6 +45,10 @@ public open class TajweedError internal constructor(
      *  call that needs no file it lacks (a refusal of the Core on the device, a request of no model file). */
     @Volatile internal var needs40: String? = null
 
+    /** SDK 4.1.0: the Core's status and detail behind this failure, set where a Core status becomes an SDK
+     *  error ([ai.quranlab.tajweedformer.core.CoreException.toError]): an update's trial names it in its report. */
+    @Volatile internal var core40: Pair<Int, Int>? = null
+
     /**
      * SDK 4.0.2: where the cause of this failure is, the same tokens as the SDK's error report of it:
      * the stage and reason, and when known the HTTP status of the answer that failed, the system error's class and its

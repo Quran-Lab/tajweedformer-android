@@ -2,6 +2,7 @@ package ai.quranlab.tajweedformer.cloud
 
 import ai.quranlab.tajweedformer.DownloadCarrier
 import ai.quranlab.tajweedformer.Json
+import ai.quranlab.tajweedformer.Quran
 import ai.quranlab.tajweedformer.RecitedReport
 import ai.quranlab.tajweedformer.Restart
 import ai.quranlab.tajweedformer.SdkInfo
@@ -359,7 +360,7 @@ internal class Telemetry(
      * with telemetry off.
      */
     fun sealHosts(ctx: TelemetryContext): Boolean {
-        if (!enabled || !PerHostCounts.send) return false
+        if (!enabled || !PerHostCounts.send || detached) return false
         return try {
             synchronized(lock) {
                 val today = Day.of(clock())
@@ -417,21 +418,26 @@ internal class Telemetry(
 
     /**
      * One finished take, counted once by its source (SPEC 17.1's precedence, 17.6): the detector's range when it found
-     * one (`ayahs`, `surah_ayahs`, `juz_ayahs`, `repeat_ayahs`), else the app's report (`app_ayahs`,
-     * `app_surah_ayahs`), else nothing; and the app's judgement (17.9) paired with the measured ayahs where there are,
-     * else with the app's. The count joins the take's own UTC day, and a take id counted before counts nothing.
-     * Returns false when nothing could be written (the take stays to be counted).
+     * one (`ayahs`, `surah_ayahs`, `juz_ayahs`, `repeat_ayahs`, and from SDK 4.1.0 `ayah_counts`), else the app's
+     * report (`app_ayahs`, `app_surah_ayahs`), else nothing; and the app's judgement (17.9) paired with the measured
+     * ayahs where there are, else with the app's. The count joins the take's own UTC day, and a take id counted before
+     * counts nothing. Returns false when nothing could be written (the take stays to be counted).
+     *
+     * SDK 4.1.0 (ANALYTICS_40 22.7.2): the measured range adds 1 to each of its ayahs in `ayah_counts`,
+     * in the same step, day and take-id check as `ayahs`, ties or not (only the juz and the repeats leave a tie out). A
+     * range outside the ayah table (the Core never gives one) counts as nothing found (22.7.2 item 4), for `ayahs` too.
      */
     fun recordTake(t: TakeRecord): Boolean {
         var ok = false
         recDay(Day.of(t.day * 86_400_000L)) { a ->
             if (t.id in a.m40.recitedIds) { ok = true; return@recDay }
             val r = t.report
-            val measured = t.found == true
+            val measured = t.found == true && Quran.inTable(t.surah, t.first, t.last)
             if (measured) {
                 val n = t.last - t.first + 1
                 a.ayahs += n
                 a.coverage[t.surah] += n
+                for (ay in t.first..t.last) a.ayahCounts.merge(t.surah * 1000 + ay, 1, Int::plus)
                 // a take counted through a refrain tie (R5 `ties`): its copies elsewhere are not known here, so it counts
                 // toward no juz (17.8: only when every copy lies in that juz) and no repeat (17.8: not through a tie)
                 for (ay in t.first..t.last) {
@@ -636,6 +642,7 @@ internal class Telemetry(
     }
 
     private fun write(d: String, a: DayAggregate) {
+        if (detached) return
         dir.mkdirs()
         val tmp = File(dir, "$d.json.tmp")
         java.io.FileOutputStream(tmp).use { out ->
@@ -651,7 +658,13 @@ internal class Telemetry(
         if (force || now - lastWrite > 30_000) persistNow()
     }
 
+    /** A Client replaced by another writes its counts once and never again ([detach]). */
+    @Volatile private var detached = false
+
+    fun detach() = synchronized(lock) { detached = true }
+
     private fun persistNow() {
+        if (detached) return
         val d = day ?: return
         val a = agg ?: return
         if (!dirty) return
@@ -711,7 +724,7 @@ internal class Telemetry(
      * number of reports sealed.
      */
     fun seal(ctx: TelemetryContext): Int {
-        if (!enabled) return 0
+        if (!enabled || detached) return 0
         return try {
             synchronized(lock) {
                 var n = 0
@@ -882,14 +895,14 @@ internal object Promo {
     const val NOT_ATTESTED = "not_attested"
 
     /**
-     * The switch of [NOT_ATTESTED] on the wire: on since the server takes it (qlab-api, 2026-11-23). Off, the same
+     * The switch of [NOT_ATTESTED] on the wire: on since the server takes it. Off, the same
      * state is counted as `denylist`, as 4.0.2 to 4.0.4 counted it.
      */
     @Volatile @JvmField var sendNotAttested: Boolean = true
 
     /**
      * SDK 4.0.5: a promotions entry's `live` goes out only from an SDK of 4.0.5 or later; the
-     * server refuses the whole delta that carries it from an earlier version (qlab-api takes it since 11-23 15:27Z).
+     * server refuses the whole delta that carries it from an earlier version.
      * The day file keeps it in any case. Tests set it.
      */
     @Volatile @JvmField var sendLive: Boolean =
@@ -906,7 +919,7 @@ internal object Promo {
     const val NOT_NOW_FROM = "4.0.5"
 
     /**
-     * 21.7 item 7: the switch of `not_now` on the wire: on since the server takes it (qlab-api 06b1315, live). Off: the
+     * 21.7 item 7: the switch of `not_now` on the wire: on since the server takes it. Off: the
      * cuts are counted and kept with the day, never sent (held across send points until it is on). Tests set it.
      */
     @Volatile @JvmField var sendNotNow: Boolean = true
@@ -1112,8 +1125,8 @@ internal class DownloadCounts(var bytes: Long = 0, var success: Int = 0, var fai
         const val COUNT_MAX = 10_000_000L
 
         /**
-         * The switch of 38.8's five fields on the wire: on since the server takes them (qlab-api 7f02471, 2026-11-23
-         * 15:27Z). Off: counted and kept with the day, never sent (held across send points until it is on).
+         * The switch of 38.8's five fields on the wire: on since the server takes
+         * them. Off: counted and kept with the day, never sent (held across send points until it is on).
          */
         @Volatile @JvmField var sendContinuity: Boolean = true
 
@@ -1225,6 +1238,8 @@ internal class DayAggregate {
     var readySealed = false
     /** SDK 4.0: [ayahs] and [coverage] are the MEASURED ayahs (17.1); the app's fallback and 17.8, 17.9 are here. */
     val m40 = Measured40()
+    /** SDK 4.1.0 (22.7): how many measured takes of the delta held each ayah, by `surah * 1000 + ayah`; written with [ayahs]. */
+    val ayahCounts = HashMap<Int, Int>()
 
     fun cohort(k: CohortKey): Cohort = cohorts.getOrPut(k) { Cohort() }
 
@@ -1273,6 +1288,7 @@ internal class DayAggregate {
     fun toStore(): Map<String, Any?> = linkedMapOf(
         "cohorts" to cohorts.map { (k, c) -> TelemetryPayload.cohortJson(k, c, store = true) },
         "coverage" to coverage.withIndex().filter { it.value > 0 }.associate { it.index.toString() to it.value },
+        "ayah_counts" to ayahCounts.entries.sortedBy { it.key }.associate { (k, n) -> "${k / 1000}:${k % 1000}" to n },
         "downloads" to downloads.map { (k, d) -> linkedMapOf<String, Any?>("revision" to k.revision, "build" to k.build, "profile" to k.profile, "bytes" to d.bytes,
             "success" to d.success, "failed" to d.failed, "resumed" to d.resumed, "failure_reasons" to d.reasons).also { d.storeContinuity(it) } },
         "launches" to launches, "ayahs" to ayahs, "words" to words, "rule_checks" to ruleChecks, "rule_flags" to ruleFlags,
@@ -1321,6 +1337,13 @@ internal class DayAggregate {
                 c.audioMs = l("audio_ms"); c.speechMs = l("speech_ms"); c.silenceMs = l("silence_ms"); c.computeUs = l("compute_us")
             }
             (m["coverage"] as? Map<String, Any?>)?.forEach { (s, n) -> s.toIntOrNull()?.takeIf { it in 1..114 }?.let { a.coverage[it] = (n as Double).toInt() } }
+            // SDK 4.1.0 (22.7; a day stored before has none)
+            (m["ayah_counts"] as? Map<String, Any?>)?.forEach { (k, n) ->
+                val s = k.substringBefore(':').toIntOrNull() ?: return@forEach
+                val ay = k.substringAfter(':').toIntOrNull() ?: return@forEach
+                val c = (n as? Double)?.toInt() ?: 0
+                if (c > 0 && Quran.inTable(s, ay, ay)) a.ayahCounts[s * 1000 + ay] = c
+            }
             (m["downloads"] as? List<Any?>)?.forEach { x ->
                 val o = x as Map<String, Any?>
                 a.downloads[DownloadKey(o["revision"] as String, o["profile"] as String, o["build"] as? String ?: "")] = DownloadCounts(
@@ -1404,9 +1427,14 @@ internal object Hist {
 
 }
 
-/** The v2 body: closed schema, zero buckets left out ("missing buckets mean 0"), at most 32 KB. */
+/** The v2 body: closed schema, zero buckets left out ("missing buckets mean 0"), at most 64 KB. */
 internal object TelemetryPayload {
-    const val MAX_BYTES = 32 * 1024
+    /** SDK 4.1.0 (ANALYTICS_40 22.7.3 item 3): the server takes an SDK 4 body up to 65,536 bytes (it took 32,768
+     *  before, and still does for a body of an SDK before 4.0): `ayah_counts` alone may take 36,002. */
+    const val MAX_BYTES = 64 * 1024
+
+    /** SDK 4.1.0 (22.7.3): the keys of `ayah_counts` a body carries at most. */
+    const val AYAH_KEYS_MAX = 2_000
 
     /** Every body's `sdk_version`: [SdkInfo.VERSION]. A test sets a later one to build the body that SDK builds (38.8's
      *  fields go only in a body of 4.0.5 or later, [DownloadCounts.onWire]). */
@@ -1455,6 +1483,22 @@ internal object TelemetryPayload {
         }
         hist(c.tokens, Telemetry.TOKEN_HEADS)?.let { o["tokens"] = it }
         return o
+    }
+
+    /** SDK 4.1.0 (22.7.3 item 1): the delta's counted ayahs, the largest count first, equal counts in mushaf order. */
+    private fun ayahRanked(a: DayAggregate): List<Map.Entry<Int, Int>> =
+        a.ayahCounts.entries.filter { it.value > 0 }.sortedWith(compareBy<Map.Entry<Int, Int>>({ -it.value }, { it.key }))
+
+    /**
+     * `ayah_counts` with the first [n] of [ranked] in mushaf order (`"<surah>:<ayah>"`, no leading zero, each at most
+     * 10,000,000), and `ayah_counts_dropped`, how many ayahs were left out (keys, not their counts), only beside them.
+     */
+    private fun putAyahCounts(b: MutableMap<String, Any?>, ranked: List<Map.Entry<Int, Int>>, n: Int) {
+        b.remove("ayah_counts")
+        b.remove("ayah_counts_dropped")
+        if (n <= 0) return
+        b["ayah_counts"] = ranked.take(n).sortedBy { it.key }.associate { (k, c) -> "${k / 1000}:${k % 1000}" to minOf(c, 10_000_000) }
+        if (ranked.size > n) b["ayah_counts_dropped"] = minOf(ranked.size - n, 6_236)
     }
 
     /** The v2 body of one delta; [reportId] (32 lower-case hex) is always sent. Null when nothing was counted. */
@@ -1539,6 +1583,11 @@ internal object TelemetryPayload {
         if (a.launches > 0) b["launches"] = cap(a.launches)
         if (a.ayahs > 0) b["ayahs"] = cap(a.ayahs)
         if (cov.isNotEmpty()) b["surah_ayahs"] = cov
+        // SDK 4.1.0 (22.7.1, 22.7.3): how often each measured ayah was recited, at most [AYAH_KEYS_MAX] keys: the largest
+        // counts kept, equal counts in mushaf order; `ayah_counts_dropped` says how many ayahs were left out. SDK-measured:
+        // never listed in `reported`
+        val ranked = ayahRanked(a)
+        putAyahCounts(b, ranked, minOf(ranked.size, AYAH_KEYS_MAX))
         if (a.words > 0) b["words"] = cap(a.words)
         val checks = a.ruleChecks.filter { (k, n) -> n > 0 && Telemetry.RULE_KEY.matches(k) }.entries.take(Telemetry.MAX_RULES).associate { it.key to cap(it.value) }
         if (checks.isNotEmpty()) b["rule_checks"] = checks
@@ -1566,6 +1615,14 @@ internal object TelemetryPayload {
             a.ready?.takeIf { !it.isEmpty }?.let { r -> b["ready"] = r.json(dayFirst = !a.readySealed) }
         }
         var bytes = Json.write(b).toByteArray(Charsets.UTF_8)
+        // SDK 4.1.0 (22.7.3 item 3): over the cap with `ayah_counts`: more of the smallest counts go, by the same rule,
+        // until it fits (a key and its count take 8 to 18 bytes, so each round drops no more than the excess needs)
+        var keys = (b["ayah_counts"] as? Map<*, *>)?.size ?: 0
+        while (bytes.size > MAX_BYTES && keys > 0) {
+            keys = maxOf(0, keys - maxOf(1, (bytes.size - MAX_BYTES + 17) / 18))
+            putAyahCounts(b, ranked, keys)
+            bytes = Json.write(b).toByteArray(Charsets.UTF_8)
+        }
         // over the cap (never seen in practice): the histograms of quality go first, then cohorts
         if (bytes.size > MAX_BYTES) {
             @Suppress("UNCHECKED_CAST")

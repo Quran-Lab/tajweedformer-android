@@ -47,7 +47,7 @@ import ai.quranlab.tajweedformer.HttpTransport as ModelTransport
  *   request, the pauses of 16.2 on a scale of 10 ms a second, the end, what is stored, and `P` after it);
  * - `first_manifest`: the folder and the hosts of a build's manifest through [ModelStore.manifestFor]. Android asks for a
  *   lease with the config's `key_id` (`recommended.key_id`), so it needs no manifest before its first lease: the first
- *   manifest comes from the folder the first lease answer names, which qlab-api makes from MODEL_BASE's path, the config's
+ *   manifest comes from the folder the first lease answer names, which the server makes from its models path, the config's
  *   model, the build and the folder, on the first model host. Each case is replayed with that folder.
  */
 @Suppress("UNCHECKED_CAST")
@@ -588,7 +588,7 @@ class EndpointsVectorsTest : ai.quranlab.tajweedformer.OpenChecked() {
             val r = c["recommended"] as Map<String, Any?>
             val folder = "/models/${r["model"]}/${r["revision"]}/${r["folder"]}/"
             assertEquals("${c["name"]}", c["path"], folder + ModelManifest.FILE_NAME)
-            // no lease yet: the folder the first lease answer names (qlab-api's MODEL_BASE on the first model host)
+            // no lease yet: the folder the first lease answer names (the server's models path on the first model host)
             val base = c["lease_base"] as String? ?: "https://${models[0]}$folder"
             for ((p, want) in listOf(models[0] to c["asks_with_p_first"], models[1] to c["asks_with_p_standby"])) {
                 val e = Endpoints(clock = { NOW })

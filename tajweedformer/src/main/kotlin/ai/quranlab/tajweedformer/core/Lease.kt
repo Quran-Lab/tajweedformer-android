@@ -75,22 +75,27 @@ internal data class LeaseRecord(
     /** The lease's issue time (the answer's `iat`, server seconds; 0 in a record of SDK 4.0.1): a record never gives way
      *  to one whose lease the server issued before it. */
     val iat: Long = 0,
+    /** SDK 4.1.0: when the Core took this lease (ms, this device's clock; 0 in a record of an SDK before 4.1.0): no
+     *  refresh within [LeaseClient.FLOOR_MS] of it. */
+    val okAtMs: Long = 0,
+    /** SDK 4.1.0: good leases in a row of this build that the Core called due at once ([LeaseClient.heldAfter]). */
+    val dueRun: Int = 0,
 ) {
     fun json(): Map<String, Any?> = linkedMapOf("build" to build, "base" to base, "exp" to exp, "refresh_after" to refreshAfter,
-        "failures" to failures, "next_try_ms" to nextTryMs, "iat" to iat)
+        "failures" to failures, "next_try_ms" to nextTryMs, "iat" to iat, "ok_at_ms" to okAtMs, "due_run" to dueRun)
 
     companion object {
         fun of(o: Map<*, *>?): LeaseRecord? {
             o ?: return null
             return LeaseRecord(o["build"] as? String ?: return null, o["base"] as? String, (o["exp"] as? Double)?.toLong() ?: 0,
                 (o["refresh_after"] as? Double)?.toLong() ?: 0, (o["failures"] as? Double)?.toInt() ?: 0, (o["next_try_ms"] as? Double)?.toLong() ?: 0,
-                (o["iat"] as? Double)?.toLong() ?: 0)
+                (o["iat"] as? Double)?.toLong() ?: 0, (o["ok_at_ms"] as? Double)?.toLong() ?: 0, (o["due_run"] as? Double)?.toInt() ?: 0)
         }
     }
 }
 
 /**
- * One Core per storage folder and install key in the process (the design approved for Apple and Android, 2026-11-22). A
+ * One Core per storage folder and install key in the process (the same design for Apple and Android). A
  * lease client takes the live Core of its folder and key while any holder still has it (an open client, an attempt in
  * flight of a client that closed), so a new client never makes a second Core over the same saved state, and the late
  * answer of a closed client's attempt goes into the Core the new client uses. The Core is destroyed when its last holder
@@ -196,6 +201,25 @@ internal class CoreRegistry {
         }
     }
 
+    /**
+     * SDK 4.1.0: waits at most [waitMs] while any model is open or opening in [core] (any owner's: the Core installs
+     * nothing while one is), looking at [stop] every 200 ms. True when none is left; false when the wait ran out, [stop]
+     * said so or the thread was interrupted (its interrupt kept).
+     */
+    fun awaitNone(core: Core, waitMs: Long, stop: () -> Boolean): Boolean {
+        val end = System.nanoTime() + waitMs * 1_000_000
+        synchronized(modelsChanged) {
+            while (true) {
+                val open = synchronized(this) { entries.values.firstOrNull { it.core === core }?.models?.size } ?: return true
+                if (open == 0) return true
+                if (stop()) return false
+                val ms = (end - System.nanoTime()) / 1_000_000
+                if (ms <= 0) return false
+                try { modelsChanged.wait(minOf(ms, 200L)) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); return false }
+            }
+        }
+    }
+
     /** The lock of [dir]'s lease files: lease.json is read, compared and written under it, by every client of the folder. */
     fun folderLock(dir: File): Any = synchronized(this) { folderLocks.getOrPut(name(dir)) { Any() } }
 
@@ -233,7 +257,246 @@ internal class LeaseFailure(val kind: String, val error: TajweedError, /** a sto
      *  `pending` (the background takes over), `judged`, `unsupported` or `refusal`; null otherwise. */
     @Volatile var attestClass: String? = null
 
+    /** The answer's `Retry-After` (s, 0 for none): the floor of the next attempt's wait (18.4.7.3; an update's own row,
+     *  contract 44.6 item 3). */
+    @Volatile var retryAfterS: Int = 0
+
     override fun fillInStackTrace(): Throwable = this
+}
+
+/**
+ * SDK 4.1.0, contract 44.5 and 44.7 item 2: an update's window, from its lease to the build in use's lease put back. A
+ * take that starts [stop]s it: a lease of the update not yet in the Core never goes in ([accepting] throws
+ * [SideStopped]), the install stops between files, and when the Core did take the update's lease the take waits for
+ * the window's [end] (the put-back, a local call) before it starts.
+ */
+internal class SideWindow(
+    /** The update's build, whose lease this window may put into the Core. */
+    val build: String = "",
+    /** Who runs it (a Client): its close ends it. */
+    val owner: Any? = null,
+) {
+    private val lock = Any()
+    private var stopped = false
+    private var accepted = false
+    private val ended = java.util.concurrent.CountDownLatch(1)
+
+    /** [accept] (the Core's accept of the update's lease) unless a take started: then [SideStopped], nothing accepted. */
+    fun <T> accepting(accept: () -> T): T = synchronized(lock) {
+        if (stopped) throw SideStopped()
+        accept().also { accepted = true }
+    }
+
+    /** [accept] (a kept lease put into the Core, true when the Core took it) unless the window was stopped: false. */
+    fun acceptingKept(accept: () -> Boolean): Boolean = synchronized(lock) {
+        if (stopped) return false
+        accept().also { if (it) accepted = true }
+    }
+
+    /** The Core accepted the update's lease in this window. */
+    val wasAccepted: Boolean get() = synchronized(lock) { accepted }
+
+    /** A take started. */
+    val isStopped: Boolean get() = synchronized(lock) { stopped }
+
+    /** A take starts: the window ends at the next step; true when the Core took the update's lease (the take then waits
+     *  for [end]). */
+    fun stop(): Boolean = synchronized(lock) {
+        stopped = true
+        accepted
+    }
+
+    private val atEnd = ArrayList<() -> Unit>()
+
+    /** The window ended: the build in use's lease is back where the Core had taken the update's. What waited for the end
+     *  runs now ([whenEnded]). */
+    fun end() {
+        val todo = synchronized(lock) {
+            ended.countDown()
+            atEnd.toList().also { atEnd.clear() }
+        }
+        for (a in todo) try { a() } catch (_: Exception) {}
+    }
+
+    /** [action] when the window ends (at once when it has): a Client closed during its window
+     *  keeps its lease client open until the window's put-back is done. */
+    fun whenEnded(action: () -> Unit) {
+        val now = synchronized(lock) {
+            if (ended.count == 0L) true else { atEnd.add(action); false }
+        }
+        if (now) try { action() } catch (_: Exception) {}
+    }
+
+    fun awaitEnd(ms: Long): Boolean = ended.await(ms, java.util.concurrent.TimeUnit.MILLISECONDS)
+}
+
+/** Contract 44.7 item 2: a take started during the update's window before its lease went into the Core. */
+internal class SideStopped : RuntimeException("a take started: the update's window ends") {
+    override fun fillInStackTrace(): Throwable = this
+}
+
+/**
+ * The update's windows and trials of the process, one per lease folder (a storage), whatever Client
+ * runs them: a Client of the platform's work, the app's Client that replaced it, a second Client of the storage. A
+ * take, an open or a Client's close of any of them ends the window; a sentinel or a window flag that a live trial or
+ * window of this process wrote is no death.
+ */
+internal object UpdateWindows {
+    private val windows = java.util.concurrent.ConcurrentHashMap<String, SideWindow>()
+
+    /** The trial of each storage in the process, whatever Client runs it (one at a time, and
+     *  never beside a window). */
+    private val trials = java.util.concurrent.ConcurrentHashMap<String, Trial>()
+    private val gate = Any()
+
+    /**
+     * An update's trial (44.3). [stage] where it stands; [stop] (an app's open) ends it while it
+     * is still in its lease or install ([cancel] ends the install's work); in its open, warm chunk and close it runs on and
+     * the open waits for its end.
+     */
+    class Trial(val owner: Any?, /** The trial of an app's own open (never stopped by another open of its Client). */ val atOpen: Boolean = false) {
+        @Volatile var stage: String = "lease"
+
+        /** It passed and the new build is current: nothing of the build in use is put back after this. */
+        @Volatile var switched = false
+        private val stopped = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val ended = java.util.concurrent.CountDownLatch(1)
+        val cancel = ai.quranlab.tajweedformer.Cancellation()
+
+        /** Ends the trial when it is still in its lease or install; later stages run on (the open waits for them). */
+        fun stop() = synchronized(this) {
+            if (stage == "lease" || stage == "install") {
+                stopped.set(true)
+                cancel.cancel()
+            }
+        }
+
+        /** An open ended it in its lease or install: not now with no hold (44.7 item 0). */
+        val isStopped: Boolean get() = stopped.get()
+
+        /** [block] unless an open ended the trial (null then): the update's lease goes into the Core only while it runs. */
+        fun <T> whileRunning(block: () -> T): T? = synchronized(this) { if (stopped.get()) null else block() }
+
+        /** The trial moves on to [s]; false when an open ended it before (it ends here). */
+        fun at(s: String): Boolean = synchronized(this) {
+            if (stopped.get()) return false
+            stage = s
+            true
+        }
+
+        private val atEnd = ArrayList<() -> Unit>()
+
+        fun end() {
+            val todo = synchronized(atEnd) {
+                ended.countDown()
+                atEnd.toList().also { atEnd.clear() }
+            }
+            for (a in todo) try { a() } catch (_: Exception) {}
+        }
+
+        /** [action] when the trial ends (at once when it has): a Client closed during its trial keeps its lease client. */
+        fun whenEnded(action: () -> Unit) {
+            val now = synchronized(atEnd) { if (ended.count == 0L) true else { atEnd.add(action); false } }
+            if (now) try { action() } catch (_: Exception) {}
+        }
+
+        fun awaitEnd(ms: Long): Boolean = ended.await(ms, java.util.concurrent.TimeUnit.MILLISECONDS)
+    }
+
+    private fun key(dir: File) = dir.absoluteFile.normalize().invariantSeparatorsPath
+
+    /** [w] is the window of [dir] now; false when another one runs (one window at a time), or a trial. */
+    fun open(dir: File, w: SideWindow): Boolean = synchronized(gate) {
+        if (trials.containsKey(key(dir))) false else windows.putIfAbsent(key(dir), w) == null
+    }
+
+    fun current(dir: File): SideWindow? = windows[key(dir)]
+
+    fun close(dir: File, w: SideWindow) {
+        windows.remove(key(dir), w)
+    }
+
+    /** The window of [dir] ends now (between files) and, when the Core took the update's lease, the build in use's is put
+     *  back first: waited for at most [ms]. True when no window runs any more. */
+    fun end(dir: File, ms: Long): Boolean {
+        val w = current(dir) ?: return true
+        if (!w.stop()) return true
+        return w.awaitEnd(ms)
+    }
+
+    /** [t] is the trial of [dir] now; false when a trial or a window of it runs (whatever Client runs it). */
+    fun trialBegins(dir: File, t: Trial): Boolean = synchronized(gate) {
+        val k = key(dir)
+        // a background trial never begins during an app's open of the storage
+        if (windows.containsKey(k) || trials.containsKey(k) || (!t.atOpen && (opens[k]?.get() ?: 0) > 0)) false else { trials[k] = t; true }
+    }
+
+    fun trialEnds(dir: File, t: Trial) {
+        trials.remove(key(dir), t)
+        t.end()
+    }
+
+    fun currentTrial(dir: File): Trial? = trials[key(dir)]
+
+    /** An app's open (44.3): the trial of [dir] ends now when it is still in its lease or install;
+     *  in its open, warm chunk and close it is waited for. At most [ms]; true when none runs any more. */
+    fun endTrial(dir: File, ms: Long, sparing: Any? = null): Boolean {
+        // one read: the trial of [sparing]'s own open (a Client never stops the trial its own open runs) is left alone
+        val t = currentTrial(dir)?.takeIf { !(it.atOpen && sparing != null && it.owner === sparing) } ?: return true
+        t.stop()
+        return t.awaitEnd(ms)
+    }
+
+    /** Per storage, process-wide (a Client that replaces another keeps them): the update's lease failures in a row and
+     *  their next try (44.6 item 5's backoff, in memory). */
+    val sideFails = java.util.concurrent.ConcurrentHashMap<String, Pair<Int, Long>>()
+
+    fun sideKey(dir: File, build: String) = key(dir) + "|" + build
+
+    /** A trial or a window of [dir] runs in this process now. */
+    fun live(dir: File): Boolean = trials.containsKey(key(dir)) || windows.containsKey(key(dir))
+
+    /** The app's model opens in progress per storage; a window starts during none (the open
+     *  marks itself before it ends a window, and a window checks after it is visible). */
+    private val opens = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
+
+    fun openBegins(dir: File) = synchronized(gate) {
+        opens.computeIfAbsent(key(dir)) { java.util.concurrent.atomic.AtomicInteger() }.incrementAndGet()
+    }
+
+    fun openEnds(dir: File) {
+        opens[key(dir)]?.decrementAndGet()
+    }
+
+    fun opening(dir: File): Boolean = (opens[key(dir)]?.get() ?: 0) > 0
+
+    /** 44.1: per storage and build, the device forms this process installed for the update's
+     *  trial (its paths), in memory only: a form an earlier process made is never fresh. */
+    private val fresh = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
+
+    private fun freshKey(dir: File, build: String) = key(dir) + "|" + build
+
+    fun madeFresh(dir: File, build: String, path: String) {
+        fresh.computeIfAbsent(freshKey(dir, build)) { java.util.concurrent.ConcurrentHashMap.newKeySet() }.add(path)
+    }
+
+    /** Every one of [paths] was installed by this process since the build's last trial ended. */
+    fun allFresh(dir: File, build: String, paths: Collection<String>): Boolean {
+        val s = fresh[freshKey(dir, build)] ?: return false
+        return paths.isNotEmpty() && s.containsAll(paths)
+    }
+
+    /** The build's trial ended: its forms are fresh no more (44.1). */
+    fun freshNoMore(dir: File, build: String) {
+        fresh.remove(freshKey(dir, build))
+    }
+
+    /** Tests: what a new process knows (no form of this one is fresh, nothing kept in memory, no wait in memory). */
+    internal fun newProcessForTests() {
+        fresh.clear()
+        sideFails.clear()
+        LeaseClient.forgetKeptForTests()
+    }
 }
 
 /**
@@ -368,8 +631,7 @@ internal class LeaseClient(
             dir.mkdirs()
             val tmp = File(dir, "lease.json.tmp")
             tmp.writeText(Json.write(r.json()))
-            if (!tmp.renameTo(leaseFile)) { leaseFile.delete(); tmp.renameTo(leaseFile) }
-            true
+            replace(tmp, leaseFile)
         } catch (_: Exception) {
             false
         }
@@ -379,7 +641,26 @@ internal class LeaseClient(
         dir.mkdirs()
         val tmp = File(f.path + ".tmp")
         tmp.writeText(text)
-        if (!tmp.renameTo(f)) { f.delete(); tmp.renameTo(f) }
+        replace(tmp, f)
+    }
+
+    /**
+     * SDK 4.1.0: [tmp] put in place of [f] in one step. On the desktop JVM on Windows a rename never replaces a file and
+     * a reader (or the system's scanner) holding [f] makes a replace fail for a moment: 4.0.5 deleted [f] first, so a
+     * reader could find no lease.json, and a write that met a reader was lost (a failed attempt not counted, a hold not
+     * kept). An atomic replace, tried again for up to 200 ms; Android's rename replaces in place.
+     */
+    private fun replace(tmp: File, f: File): Boolean {
+        repeat(10) {
+            try {
+                java.nio.file.Files.move(tmp.toPath(), f.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                return true
+            } catch (_: Exception) {
+                if (tmp.renameTo(f)) return true
+                try { Thread.sleep(20) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); return false }
+            }
+        }
+        return false
     }
 
     /** The Core for the install key in force, made at first need with the saved state; null before the first attest. */
@@ -531,6 +812,10 @@ internal class LeaseClient(
 
     /** Whether another client's model is open or opening in [c]. */
     fun otherModelsOpen(c: Core): Boolean = registry.othersOpen(c, this)
+
+    /** SDK 4.1.0: blocking, at most [waitMs]: until no model (any client's) is open or opening in [c], [stop], or an
+     *  interrupt. True when none is left ([CoreRegistry.awaitNone]). */
+    fun awaitNoModels(c: Core, waitMs: Long, stop: () -> Boolean): Boolean = registry.awaitNone(c, waitMs, stop)
 
     /** A model of the Core opened or closed: the install key is not replaced while one is open (the Core's model is
      *  bound to the handle it was opened on). */
@@ -1382,17 +1667,8 @@ internal class LeaseClient(
     }
 
     fun ensure(t: LeaseTarget, roots: (Core) -> Unit): Core = try {
-        val c = core()
-        if (c != null) roots(c)
-        val r = record
-        val st = c?.tick()
-        when {
-            c != null && st!!.valid && r?.build == t.build -> c
-            // 18.4.7.1: this build's lease has expired: an attempt first, then the Core's grace decides
-            c != null && st!!.hasLease && !st.stopped && r?.build == t.build -> pastExp(c, t, roots)
-            // 24.14 item 4: refused for attestation less than 10 minutes ago: that error again, no request
-            else -> refusalHeld()?.let { it.refused = true; throw it } ?: attempt(t, roots)
-        }
+        val w = UpdateWindows.current(dir)
+        if (w != null && w.build == t.build) windowCore(w, roots) else ensureOwn(t, roots, w)
     } catch (e: CoreException) {
         // the Core closed under the call (the Client closing): the app's error through the usual path, never a crash
         if (e.status != Core.E_CLOSED) throw e
@@ -1402,18 +1678,407 @@ internal class LeaseClient(
         synchronized(lock) { core }?.let { restoreOpenRoots(it) }
     }
 
+    /** The window's own install: the Core holds the lease the window put in; it is never put in again
+     *  here (a take or an open ended the window: then nothing of it goes on), and lease.json stays the build in use's. */
+    private fun windowCore(w: SideWindow, roots: (Core) -> Unit): Core {
+        val c = core() ?: throw SideStopped()
+        roots(c)
+        if (w.isStopped || !w.wasAccepted || !c.tick().valid) throw SideStopped()
+        return c
+    }
+
+    private fun ensureOwn(t: LeaseTarget, roots: (Core) -> Unit, window: SideWindow?): Core {
+        // an open of another build (the build in use) ends an update's window first (44.3): its lease is back before
+        if (window != null) UpdateWindows.end(dir, graceWaitMs)
+        val c = core()
+        if (c != null) roots(c)
+        val r = record
+        val st = c?.tick()
+        // whose lease the Core holds; another build's (a refused put-back, a death in a window
+        // whose put-back failed) is no lease of this one, whatever lease.json names. Unknown (an install of an SDK before
+        // 4.1.0, nothing kept): lease.json's
+        val holder = if (c != null && st!!.hasLease) coreHolds() else null
+        val other = holder != null && holder != t.build
+        return when {
+            // an update's trial: its own kept lease, put into the Core, while lease.json stays the build in use's until the
+            // switch
+            c != null && localOnlyBuild == t.build && holder == t.build && st!!.valid -> c
+            c != null && st!!.valid && r?.build == t.build && !other -> c
+            // 18.4.7.1: this build's lease has expired: an attempt first, then the Core's grace decides
+            c != null && st!!.hasLease && !st.stopped && r?.build == t.build && !other -> pastExp(c, t, roots)
+            // SDK 4.1.0: another build's lease in force (an update's trial or preparation, a
+            // process that ended in one): this build's kept lease goes back into the Core with no request, when the Core
+            // still takes it
+            c != null && !st!!.stopped && (r?.build != t.build || other) && restoreKept(c, t) -> c
+            // 24.14 item 4: refused for attestation less than 10 minutes ago: that error again, no request
+            else -> refusalHeld()?.let { it.refused = true; throw it }
+                // the Core holds another build's lease (a put-back that was refused): the open's wait for
+                // this build's lease is bounded as an open past exp is (18.4.7.1); its answer is used when it comes
+                ?: if (c != null && st!!.hasLease && !st.stopped && (r?.build != t.build || other)) attemptWithin(t, roots, graceWaitMs) else attempt(t, roots)
+        }
+    }
+
+    /**
+     * SDK 4.1.0: [t]'s lease asked for again whatever the record says ([ensure] asks nothing while the record names the
+     * build and the Core's lease is valid). For an open the Core refused because the lease it holds is another key id's
+     * (`QLC_D_LEASE_KEY_ID`): the lease held is no lease of this build, so nothing holds the request back.
+     */
+    fun renew(t: LeaseTarget, roots: (Core) -> Unit): Core = try {
+        core()?.let { roots(it) }
+        attempt(t, roots)
+    } catch (e: CoreException) {
+        if (e.status != Core.E_CLOSED) throw e
+        throw LeaseFailure("other", e.toError())
+    } finally {
+        synchronized(lock) { core }?.let { restoreOpenRoots(it) }
+    }
+
+    // ---------------------------------------------------------------- the build whose lease the Core holds
+
+    /** The build of the lease the Core accepted last (the Core's status names none), in memory
+     *  and in `in_core.txt`, written at every accept; a verified stop removes it. */
+    @Volatile private var inCore: String? = null
+    private val inCoreFile = File(dir, "in_core.txt")
+
+    private fun noteInCore(build: String) {
+        inCore = build
+        try { write(inCoreFile, build) } catch (_: Exception) {}
+    }
+
+    /**
+     * The build whose lease the Core holds now: the last accept's (memory, else `in_core.txt`), checked against the kept
+     * leases' `exp` (one kept lease with the Core's `exp` names it when the mark is missing or names another); null when
+     * the Core holds no lease or it cannot be told.
+     */
+    fun coreHolds(): String? {
+        val c = try { core() } catch (_: Exception) { null } ?: return null
+        val st = try { c.tick() } catch (_: Exception) { return null }
+        if (!st.hasLease || st.stopped) return null
+        val mark = inCore ?: try { inCoreFile.readText().trim().takeIf { it.isNotEmpty() } } catch (_: Exception) { null }
+        val byExp = try {
+            keptDir.listFiles()?.mapNotNull { f ->
+                (Json.parse(f.readText()) as? Map<*, *>)?.let { LeaseRecord.of(it["record"] as? Map<*, *>) }?.takeIf { it.exp == st.exp }?.build
+            } ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        return when {
+            mark != null && (byExp.isEmpty() || mark in byExp) -> mark
+            byExp.size == 1 -> byExp.single()
+            else -> mark
+        }
+    }
+
+    // ---------------------------------------------------------------- the kept leases (SDK 4.1.0)
+
+    /**
+     * Every lease the Core accepted, kept by build (`<dir>/kept/<build>.json`: the lease's bytes
+     * and its record). The Core holds one lease, and qlc_lease_accept takes any lease that is valid at its clock for its
+     * manifest and build, so a build's kept lease goes back into the Core with no network ([restore]) after another
+     * build's lease took its place (an update's preparation or trial). A verified stop removes them all.
+     */
+    internal class Kept(val lease: ByteArray, val record: LeaseRecord)
+
+    private val keptDir = File(dir, "kept")
+
+    private fun keptFile(build: String): File = File(keptDir, build.filter { it.isLetterOrDigit() }.ifEmpty { "x" } + ".json")
+
+    /** [build]'s kept lease, or null. */
+    fun kept(build: String): Kept? {
+        val disk = try {
+            val o = Json.parse(keptFile(build).readText()) as Map<*, *>
+            Kept(b64urlDecode(o["lease"] as String), LeaseRecord.of(o["record"] as? Map<*, *>)!!)
+        } catch (_: Exception) {
+            null
+        }
+        // 44.6 item 5: what this process kept is never lowered by what is (or is not) on disk
+        val mem = keptMem[build] ?: return disk
+        return if (disk == null || disk.record.okAtMs < mem.record.okAtMs) mem else disk
+    }
+
+    /** The leases this process kept, by build, whether or not their file could be written: per storage folder, for every
+     *  Client of it in the process. */
+    private val keptMem: java.util.concurrent.ConcurrentHashMap<String, Kept> =
+        KEPT.computeIfAbsent(dir.absoluteFile.normalize().invariantSeparatorsPath) { java.util.concurrent.ConcurrentHashMap() }
+
+    /** [build]'s accepted lease kept, in memory always and on disk; false when the file could not be written. */
+    private fun keepLease(build: String, lease: ByteArray, rec: LeaseRecord): Boolean {
+        keptMem[build] = Kept(lease, rec)
+        return try {
+            keptDir.mkdirs()
+            val f = keptFile(build)
+            val tmp = File(f.path + ".tmp")
+            tmp.writeText(Json.write(linkedMapOf("lease" to ai.quranlab.tajweedformer.cloud.b64url(lease), "record" to rec.json())))
+            replace(tmp, f)
+            keptFile(build).isFile
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** The kept leases but those of [builds] go (a build that is neither the current one nor its update any more). */
+    fun keepOnly(builds: Set<String>) {
+        val names = builds.map { keptFile(it).name }.toSet()
+        try { keptDir.listFiles()?.forEach { if (it.name !in names) it.delete() } } catch (_: Exception) {}
+        keptMem.keys.retainAll(builds)
+    }
+
+    /**
+     * Contract 44.5 item 2: [build]'s kept lease put back into the Core after an update's window, with
+     * no request; lease.json is left as it is when it names [build] (the build in use's newest record and row: a refresh
+     * or a backoff made meanwhile stays), else it takes the kept record. False when nothing is kept, the Core is stopped,
+     * or it does not take the lease any more.
+     */
+    fun putBack(build: String, manifest: ByteArray): Boolean {
+        val k = kept(build) ?: return false
+        val c = try { core() } catch (_: Exception) { null } ?: return false
+        return try {
+            synchronized(folderLock) {
+                if (c.tick().stopped) return false
+                c.leaseAccept(k.lease, manifest, build)
+                noteInCore(build)
+                if (record?.build != build) saveRecord(k.record, accepted = true)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            restoreOpenRoots(c)
+        }
+    }
+
+    /** Contract 44.3 item 3: [build]'s kept lease into the Core with no request, lease.json untouched:
+     *  true when the Core took it (valid at its clock). */
+    fun acceptKept(build: String, manifest: ByteArray): Boolean {
+        val k = kept(build) ?: return false
+        val c = try { core() } catch (_: Exception) { null } ?: return false
+        return try {
+            synchronized(folderLock) {
+                if (c.tick().stopped) return false
+                c.leaseAccept(k.lease, manifest, build)
+                noteInCore(build)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * The Core holds [build]'s lease, valid at its clock for at least [marginMs] more (so not in its
+     * grace), and lease.json names it: an update's window may take that lease out of the Core and put it back after.
+     */
+    fun healthy(build: String, marginMs: Long): Boolean {
+        val c = try { core() } catch (_: Exception) { null } ?: return false
+        if (record?.build != build || kept(build) == null) return false
+        // the Core's lease is this build's (after a refused put-back it may be the update's)
+        if (coreHolds() != build) return false
+        val st = try { c.tick() } catch (_: Exception) { return false }
+        return st.hasLease && st.valid && !st.stopped && (st.exp - st.now) * 1000 >= marginMs
+    }
+
+    /** 18.4.7.1: an attempt on the open's path waited for at most [ms]; the attempt goes on, and its
+     *  answer is used when it comes. No answer by then: `needs_connection`. */
+    fun attemptWithin(t: LeaseTarget, roots: (Core) -> Unit, ms: Long): Core {
+        val run = executor.submit(java.util.concurrent.Callable { attempt(t, roots) })
+        return try {
+            run.get(ms, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (e: java.util.concurrent.ExecutionException) {
+            throw e.cause as? LeaseFailure ?: (e.cause ?: e)
+        } catch (_: java.util.concurrent.TimeoutException) {
+            throw LeaseFailure("offline", RecognizerException.NeedsConnection().at("lease", "timeout"))
+        }
+    }
+
+    /** [renew] for an open's path: at most the open's bound ([graceWaitMs], 18.4.7.1). */
+    fun renewWithin(t: LeaseTarget, roots: (Core) -> Unit): Core = try {
+        core()?.let { roots(it) }
+        attemptWithin(t, roots, graceWaitMs)
+    } catch (e: CoreException) {
+        if (e.status != Core.E_CLOSED) throw e
+        throw LeaseFailure("other", e.toError())
+    } finally {
+        synchronized(lock) { core }?.let { restoreOpenRoots(it) }
+    }
+
+    /** [ensure]'s step: [t]'s kept lease back into the Core when another build's lease is in force. It uses
+     *  [putBack], so lease.json keeps the build's newest record and row when it names the build. */
+    private fun restoreKept(c: Core, t: LeaseTarget): Boolean {
+        val k = kept(t.build) ?: return false
+        val bytes = try { t.manifest(k.record.base) } catch (_: Exception) { return false }
+        return putBack(t.build, bytes) && core() === c
+    }
+
+    /** The switch to [build] (44.2 item 3): lease.json becomes its kept record when it names another build. */
+    fun adopt(build: String) {
+        synchronized(folderLock) {
+            if (record?.build == build) return
+            val k = kept(build) ?: return
+            saveRecord(k.record, accepted = true)
+        }
+    }
+
+    /**
+     * Contract 44.5 item 1 (amended 2026-12-05, 1.23.3): [build] (the build in use) cannot be leased: lease.json names it
+     * and its last lease attempt was refused or failed (the row has a failure: a build no longer leased, 404
+     * `build_unknown`, a refusal that is not a stop), and its lease has ended past any grace at the Core's clock (the
+     * Core's lease of it is not valid and gives no grace, or the Core holds another build's lease and its kept lease has
+     * ended). An update's window then runs with nothing of it to keep or put back.
+     */
+    fun unleasable(build: String): Boolean {
+        val r = record?.takeIf { it.build == build } ?: return false
+        if (r.failures <= 0) return false
+        val c = try { core() } catch (_: Exception) { null } ?: return false
+        val st = try { c.tick() } catch (_: Exception) { return false }
+        if (st.stopped) return false
+        val holder = coreHolds()
+        if (holder == build || (holder == null && st.hasLease)) return !st.valid && !(try { c.grace().first } catch (_: Exception) { false })
+        val k = kept(build) ?: return true
+        return k.record.exp <= st.now
+    }
+
+    /**
+     * [t]'s lease asked in the background as an ordinary attempt: never while its row
+     * waits (18.4.7.3), and never within [FLOOR_MS] of its last good lease while the Core holds a valid lease of it. True
+     * when an attempt brought a lease.
+     */
+    fun renewInBackground(t: LeaseTarget, roots: (Core) -> Unit): Boolean {
+        val r = record?.takeIf { it.build == t.build }
+        if (r != null && r.failures > 0 && clock() < r.nextTryMs) return false
+        val okAt = maxOf(r?.okAtMs ?: 0L, lastGood?.first ?: 0L)
+        val holds = coreHolds() == t.build && (try { core()?.tick()?.valid } catch (_: Exception) { null } == true)
+        if (okAt > 0 && clock() - okAt in 0 until FLOOR_MS && holds) return false
+        return try {
+            renew(t, roots)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** The attempt on this thread is a side lease ([sideLease]). */
+    private val side = ThreadLocal<Boolean>()
+
+    /** Contract 44.6 item 4: when each build's re-lease was last asked of the server ([reLeaseAllowed]). */
+    private val reLetFile = File(dir, "relet.json")
+    private val reLet = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /**
+     * Contract 44.6 item 4: whether a lease of [build] may be asked of the server because an open (the app's or a
+     * trial's) met another build's lease in the Core and [build]'s kept lease could not go back: at most once per build
+     * per [FLOOR_MS] across opens and processes. True records the ask, on disk (`relet.json`, the device's clock) and in
+     * memory (a write that fails never lifts the bound).
+     */
+    fun reLeaseAllowed(build: String): Boolean = synchronized(folderLock) {
+        val now = clock()
+        val disk = try {
+            (Json.parse(reLetFile.readText()) as Map<*, *>).entries.mapNotNull { e -> (e.value as? Double)?.let { e.key as String to it.toLong() } }.toMap()
+        } catch (_: Exception) {
+            emptyMap()
+        }
+        val last = maxOf(disk[build] ?: 0L, reLet[build] ?: 0L)
+        if (last > 0 && now - last in 0 until FLOOR_MS) return false
+        reLet[build] = now
+        try { write(reLetFile, Json.write(disk.filterValues { now - it in 0 until FLOOR_MS } + (build to now))) } catch (_: Exception) {}
+        true
+    }
+
+    /** The build whose lease no attempt may ask for now ([localOnly]). */
+    @Volatile private var localOnlyBuild: String? = null
+
+    /**
+     * Contract 44.3 and 44.5 item 6 (amended 2026-12-05): [block] (an update's trial at an open: its kept lease put into
+     * the Core, its install, its open) with no lease attempt for [build] on any thread: the switch happens only while the
+     * Core holds that build's lease or its kept lease is valid, and never makes the open wait on the network.
+     */
+    fun <T> localOnly(build: String, block: () -> T): T {
+        localOnlyBuild = build
+        try {
+            return block()
+        } finally {
+            localOnlyBuild = null
+        }
+    }
+
+    /** An update's trial of [build] runs ([localOnly]). */
+    fun isLocalOnly(build: String): Boolean = localOnlyBuild == build
+
+    /** The window of the side lease on this thread ([sideLease]). */
+    private val sideWindow = ThreadLocal<SideWindow?>()
+
+    /**
+     * Contract 44.6 item 6: [t]'s lease for an update's window, the business of that build only:
+     * accepted by the Core and kept ([kept]), but never the record of the build in use, and a failure is no failure of that
+     * build's row (18.4.7.3), is never told to the Core (`qlc_lease_attempt` marks the lease the Core holds, the build in
+     * use's: its grace stays as it was), holds no attestation refusal and leaves the build in use's attempt state alone.
+     * [window] says when the Core accepted the lease (44.5 item 4: the caller puts the build in use's lease back after it
+     * only then, [restore]), and a take that started before the answer came keeps it out of the Core (44.7 item 2:
+     * [SideStopped]).
+     */
+    fun sideLease(t: LeaseTarget, roots: (Core) -> Unit, window: SideWindow): Core {
+        side.set(true)
+        sideWindow.set(window)
+        try {
+            return attempt(t, roots)
+        } finally {
+            side.remove()
+            sideWindow.remove()
+            synchronized(lock) { core }?.let { restoreOpenRoots(it) }
+        }
+    }
+
     /**
      * Whether the lease in force is due for its renewal and a refresh may run now (18.4.7's backoff). SDK 4.0.5 (contract
      * 40.4 item 1): due from `min(refresh_after, iat + (exp - iat) / 2)` on the Core's clock ([Attest40.renewDue]; the
      * record's `iat`, none in a record of an SDK before 4.0.2), so no lease is left to its last day by a late
      * `refresh_after`.
+     *
+     * SDK 4.1.0 (the lease floor): never within [FLOOR_MS] of the last good lease ([LeaseRecord.okAtMs]), and never before
+     * the record's [LeaseRecord.nextTryMs], which a lease the Core called due at once holds to the normal schedule
+     * ([heldAfter]). A refresh is for a lease that is due; a lease that is not valid any more is asked for by the open that
+     * needs it ([ensure]), floor or not. 4.0.5 asked again at every minute's tick when the Core's clock ran ahead, so such
+     * a phone could ask for a lease every minute.
+     *
+     * The floor and the hold are kept in memory too ([lastGood]), so a record that could not be written (the
+     * storage full) asks nothing sooner. The hold of a lease due at once follows the server's schedule on the
+     * device's clock, and a Core whose clock runs ahead ends the lease before it: a lease the Core no longer takes is
+     * renewed past the floor, hold or not. The row's wait after a failure (18.4.7.3) always holds.
      */
     fun refreshDue(): Boolean {
         val c = core() ?: return false
         val r = record ?: return false
+        val mem = lastGood
+        val okAt = maxOf(r.okAtMs, mem?.first ?: 0L)
+        if (okAt > 0 && clock() - okAt in 0 until FLOOR_MS) return false
         val st = try { c.tick() } catch (_: Exception) { return false }
-        val halfLife = st.refreshAfter > 0 && st.exp > 0 && st.now >= Attest40.renewDue(r.iat.takeIf { it > 0 }, st.exp, st.refreshAfter)
-        return st.hasLease && (st.refreshDue || halfLife) && clock() >= r.nextTryMs
+        if (!st.hasLease || !dueOn(st, r.iat)) return false
+        if (r.failures > 0) return clock() >= r.nextTryMs
+        return !st.valid || clock() >= maxOf(r.nextTryMs, mem?.second ?: 0L)
+    }
+
+    /** The last lease the Core accepted in this process: when it was taken and its hold (ms, the
+     *  device's clock), whether its record was written or not. */
+    @Volatile private var lastGood: Pair<Long, Long>? = null
+
+    /** The Core's answer [st] says the lease (issued at [iat], server seconds; 0: not known) is due for its renewal. */
+    private fun dueOn(st: LeaseStatus, iat: Long): Boolean {
+        val halfLife = st.refreshAfter > 0 && st.exp > 0 && st.now >= Attest40.renewDue(iat.takeIf { it > 0 }, st.exp, st.refreshAfter)
+        return st.refreshDue || halfLife
+    }
+
+    /**
+     * SDK 4.1.0: the record of a good lease, as [accept] writes it, when the Core calls the lease it has just taken due at
+     * once (its clock ahead of the server's: the c3 Core adds a reboot it saw to its clock, and that clock never goes
+     * back). Said once a UTC day (an issue report, as the SDK reports its other faults); the next refresh then waits the
+     * normal schedule on this device's clock (the lease's own `min(refresh_after, half its life)` after the accept), or
+     * [backoffMs] of the run of such leases when that is longer. Never a loop: one lease a schedule at most.
+     */
+    private fun heldAfter(rec: LeaseRecord, before: LeaseRecord?, st: LeaseStatus?): LeaseRecord {
+        if (st == null || !st.hasLease || !dueOn(st, rec.iat)) return rec
+        val run = (before?.takeIf { it.build == rec.build }?.dueRun ?: 0) + 1
+        val scheduleMs = if (rec.iat > 0 && rec.refreshAfter > rec.iat) (Attest40.renewDue(rec.iat, rec.exp, rec.refreshAfter) - rec.iat) * 1000 else 0L
+        try { report("other", DUE_AT_ONCE) } catch (_: Exception) {}
+        return rec.copy(nextTryMs = clock() + maxOf(scheduleMs, backoffMs(run, 0, random), FLOOR_MS), dueRun = run)
     }
 
     /**
@@ -1422,6 +2087,9 @@ internal class LeaseClient(
      * valid lease is never in question while it waits.
      */
     fun refreshIfDue(t: LeaseTarget, roots: (Core) -> Unit, failed: (LeaseFailure) -> Unit = {}) {
+        // no refresh while an update's window or trial runs (its lease, not the build in use's, is in
+        // the Core then); the next tick after it asks
+        if (UpdateWindows.live(dir) || localOnlyBuild != null) return
         if (!refreshDue()) return
         try {
             attempt(t, roots)
@@ -1574,11 +2242,19 @@ internal class LeaseClient(
             val verified = synchronized(folderLock) {
                 val v = r.status in 400..499 && r.status != 429 && r.body.isNotEmpty() &&
                     try { c.refusalAccept(r.body, key.keyId) } catch (_: Exception) { false }
-                if (v || stop) registry.cleared(dir)
+                // only a stop the Core verified clears the install's leases (24.4 rule 3: one it did not
+                // verify is a refusal, server_rejected); so an update's side lease, answered with a stop that does not
+                // verify, never touches the build in use's files (44.6 item 6)
+                val clears = v
+                if (clears) registry.cleared(dir)
                 // lease.json goes whatever its lease's issue time (a clear never passes the monotonic save)
-                if (stop) {
+                if (clears && stop) {
                     saveRecord(null)
                     refusedFile.delete()
+                    try { keptDir.deleteRecursively() } catch (_: Exception) {}
+                    keptMem.clear()
+                    inCore = null
+                    inCoreFile.delete()
                 }
                 v
             }
@@ -1665,6 +2341,9 @@ internal class LeaseClient(
      * lease). The Core keeps it with the lease in its saved state.
      */
     private fun attempt(t: LeaseTarget, roots: (Core) -> Unit): Core {
+        // contract 44.3 and 44.5 item 6 (amended 2026-12-05): the open that switches to an update makes no lease attempt
+        // for it, whatever thread would ask ([localOnly]): no request, nothing recorded
+        if (localOnlyBuild == t.build) throw LeaseFailure("offline", RecognizerException.NeedsConnection().at("lease", "network"))
         synchronized(graceLock) { attempting++ }
         lastAnswer.set(null)
         val holds = ArrayList<Core>(1)
@@ -1676,13 +2355,16 @@ internal class LeaseClient(
         val op = ai.quranlab.tajweedformer.cloud.OpChain.begin()
         try {
             val c = request(t, roots)
-            synchronized(graceLock) { attEndMs = 0; attFailure = null; attRetryAfterS = 0 }
+            // the build in use's last attempt ended at a lease (a side lease is another build's: contract 44.6 item 6)
+            if (side.get() != true) synchronized(graceLock) { attEndMs = 0; attFailure = null; attRetryAfterS = 0 }
             return c
         } catch (f: LeaseFailure) {
             op.first.chain()?.let { ch -> f.error.cause40 = (f.error.cause40 ?: ai.quranlab.tajweedformer.cloud.ErrorCause.of(f.error)).copy(chain = ch) }
             // an attempt the Client's close cancelled is no failed attempt: the Core is told nothing, the row stays
-            if (!closing) {
-                f.refused = lastAnswer.get()?.apiRefusal == true
+            f.refused = lastAnswer.get()?.apiRefusal == true
+            f.retryAfterS = lastAnswer.get()?.retryAfterS ?: 0
+            // SDK 4.1.0: a side lease's failure is its build's business only ([sideLease])
+            if (!closing && side.get() != true) {
                 told(f)
                 if (!f.stopped) failedInRow(lastAnswer.get()?.retryAfterS ?: 0)
                 noteRefusal(f)
@@ -1797,6 +2479,11 @@ internal class LeaseClient(
             "the lease answer failed the check $check").at("lease", "invalid_answer", r.status, check)), check)
         Attest40.leaseAnswer(r.body)?.let { notALease(it) }
         val o = r.json()!!
+        // SDK 4.1.0 (spec fix 17, 18.4.7.4, contract 44.8): the answer's signed `time` goes to the Core before its lease,
+        // so the lease is judged at the server's time (a Core whose clock ran ahead refused fresh leases as expired, and
+        // the phone asked for leases in a loop). A Core without qlc_lease_time is handed nothing; a time it refuses changes nothing, and
+        // the answer goes on either way. The put-back of a kept lease ([restore]) is no answer and hands over none.
+        (o["time"] as? String)?.takeIf { it.length in 1..1024 }?.let { c.leaseTime(it) }
         val lease = b64urlDecode(o["lease"] as String)
         // the build's folder: only on a host of the allow-list (28.4, [baseOk]); no file is fetched from any other
         val base = (o["base"] as String).takeIf { baseOk(it) } ?: notALease("base_host")
@@ -1811,9 +2498,20 @@ internal class LeaseClient(
             // the request's failure; a new request asks the server, which refuses a stopped key)
             if (registry.clears(dir) != clearsBefore) throw CoreException(Core.E_STOPPED, 0, "qlc_lease_accept")
             val cur = record
-            if (upgraded == null && cur != null && cur.build == t.build && cur.iat > iat && (try { c.tick().valid } catch (_: Exception) { false })) return
+            val isSide = side.get() == true
+            if (!isSide && upgraded == null && cur != null && cur.build == t.build && cur.iat > iat && (try { c.tick().valid } catch (_: Exception) { false })) return
             try {
-                c.leaseAccept(lease, manifest, t.build)
+                val w = sideWindow.get()
+                if (isSide && w != null) {
+                    // an answer that comes after a take ended the window is kept (the next window reuses it
+                    // with no request), never put into the Core
+                    if (w.isStopped) {
+                        keepLease(t.build, lease, LeaseRecord(t.build, base, exp, refresh, iat = iat, okAtMs = clock()))
+                        throw SideStopped()
+                    }
+                    w.accepting { c.leaseAccept(lease, manifest, t.build) }
+                } else c.leaseAccept(lease, manifest, t.build)
+                noteInCore(t.build)
             } catch (e: CoreException) {
                 // a lease the Core refuses is no lease (28.3: unreachable, the next host), named by its check
                 // ([Attest40.coreAccept]); a key store that lost the key is the request's own failure (request(): a new key,
@@ -1829,7 +2527,25 @@ internal class LeaseClient(
             upgraded?.invoke()
             (o["piece"] as? String)?.takeIf { it.length in 1..8192 }?.let { p -> try { c.leasePiece(b64urlDecode(p)) } catch (_: Exception) {} }
             (o["install_cert"] as? String)?.let { s -> InstallCert.parse(s)?.let { synchronized(lock) { write(certFile, it.encoded) } } }
-            saveRecord(LeaseRecord(t.build, base, exp, refresh, iat = iat), accepted = true)
+            // SDK 4.1.0: when it was taken (the floor of refreshDue), held to the normal schedule when the Core calls it due
+            // at once; 4.0.5 wrote no wait here, and the next minute's tick asked again
+            // SDK 4.1.0: every accepted lease is kept, to go back into the Core with no request
+            val taken = LeaseRecord(t.build, base, exp, refresh, iat = iat, okAtMs = clock())
+            if (isSide) {
+                // 44.6 item 5: a side lease that cannot be kept on disk is a failure of the
+                // update's lease (its row's backoff), so a full disk never makes every preparation ask again; this process
+                // keeps it in memory meanwhile (its floor)
+                if (!keepLease(t.build, lease, taken)) {
+                    // the device's storage, not the host: no other host is asked (a TajweedError ends the request)
+                    throw RecognizerException.StorageFailed("the update's lease could not be kept").at("lease", "storage")
+                }
+                return
+            }
+            val st = try { c.tick() } catch (_: Exception) { null }
+            val held = heldAfter(taken, cur, st)
+            lastGood = held.okAtMs to held.nextTryMs
+            keepLease(t.build, lease, held)
+            saveRecord(held, accepted = true)
             refusedFile.delete()
         }
     }
@@ -1926,8 +2642,19 @@ internal class LeaseClient(
     }
 
     companion object {
+        /** The leases kept in memory, per storage folder ([keptMem]). */
+        private val KEPT = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ConcurrentHashMap<String, Kept>>()
+
+        internal fun forgetKeptForTests() = KEPT.values.forEach { it.clear() }
+
         /** How long [close] waits for a lease attempt in flight before it cancels it. */
         const val CLOSE_WAIT_MS = 3_000L
+
+        /** SDK 4.1.0, the lease floor: no refresh of a lease within this time of the good lease before it ([refreshDue]). */
+        const val FLOOR_MS = 30 * 60_000L
+
+        /** SDK 4.1.0: the issue's code when the Core calls a lease it has just taken due at once ([heldAfter]). */
+        const val DUE_AT_ONCE = "lease:due_at_once"
 
         /**
          * Whether a lease answer's `base` may be used as the build's folder: https, a host of

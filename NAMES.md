@@ -34,12 +34,22 @@ explicit API mode, and the Quran Lab Core inside it has no public Kotlin name at
 | `TajweedEvent.Resumed` | class |  |  |
 | `TajweedEvent.SpeechEnded` | class |  | `atMs`, `silenceMs` |
 | `TajweedEvent.SpeechStarted` | class |  | `atMs` |
+| `TajweedFormEnd` | enum class |  |  |
+| `TajweedFormMode` | enum class |  |  |
+| `TajweedFormStart` | enum class |  |  |
 | `TajweedFrame` | class |  | `index`, `top`, `topLogProb`, `runnerUp`, `margin`, `topK`, `topKLogProbs`, `startMs` |
 | `TajweedHead` | class | `get` | `name`, `kind`, `frameMs`, `frames`, `classes`, `values`, `classNames` |
 | `TajweedHead.Kind` | enum class |  |  |
 | `TajweedHeads` | class | `get`, `greedy`, `decoded` | `names` |
+| `TajweedMaddClass` | enum class |  |  |
+| `TajweedMaddKind` | enum class |  |  |
 | `TajweedModel` | class | `chunkMs`, `listen`, `session` | `id`, `version`, `build`, `contexts`, `defaultContext`, `tokens`, `calibration`, `reference`, `sampleClips`, `backend` |
-| `TajweedReference` | class | `fetch`, `units` | `isDownloaded` |
+| `TajweedReference` | class | `fetch`, `units`, `words`, `crossAyah`, `names` | `isDownloaded` |
+| `TajweedReferenceCrossAyah` | class |  | `previous`, `next` |
+| `TajweedReferenceForm` | class |  | `start`, `end`, `mode`, `crossAyah`, `wajh`, `units` |
+| `TajweedReferenceMadd` | class |  | `unit`, `maddClass`, `kind`, `allowed`, `accepted`, `canonical`, `maddLetter` |
+| `TajweedReferenceUnitFlags` | class |  | `geminate`, `qalqalahSite`, `qalqalah`, `ghunna`, `tafkheem` |
+| `TajweedReferenceWord` | class |  | `index`, `offset`, `units`, `flags`, `madd`, `forms`, `stoppableAfter` |
 | `TajweedSession` | class | `push`, `finish`, `cancel`, `reportRecited` | `chunks`, `events`, `backend` |
 | `TajweedSessionOptions` | class |  | `context`, `sampleRate`, `heads`, `backend`, `topK`, `endOnSilenceMs`, `pace` |
 | `TajweedSessionOptions.Backend` | enum class |  |  |

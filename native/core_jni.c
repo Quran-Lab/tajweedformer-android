@@ -96,6 +96,8 @@ static struct {
   int (*accel_allowed)(qlc_core *);
   qlc_stream *(*stream_create_on)(qlc_model *, int, int *);
   int (*stream_backend)(const qlc_stream *);
+  /* optional (NULL when the Core has none): spec fix 17's signed time, QLC_CLOCK_ANCHOR (c4 and later) */
+  int (*lease_time)(qlc_core *, const char *, size_t);
 } Q;
 
 static void *sym(void *lib, const char *name) {
@@ -171,6 +173,8 @@ static int bind_core(const char *path) {
   B(stream_create_on, "qlc_stream_create_on");
   B(stream_backend, "qlc_stream_backend");
 #undef B
+  /* optional: a Core before spec fix 17 has no qlc_lease_time, and it is handed no time */
+  *(void **)(&Q.lease_time) = sym(lib, "qlc_lease_time");
   Q.bound = 1;
   return 0;
 }
@@ -897,6 +901,21 @@ static jint n_lease_piece(JNIEnv *env, jclass c, jlong hp, jbyteArray piece) {
   return r;
 }
 
+/* 18.4.7.4 (spec fix 17): the answer's signed `time`, before qlc_lease_accept of the same answer. 1 when the Core has
+ * no qlc_lease_time (a Core before spec fix 17: handed nothing), else its status; out[0] the detail */
+static jint n_lease_time(JNIEnv *env, jclass c, jlong hp, jstring time, jintArray out) {
+  (void)c;
+  Host *h = host_of(env, hp);
+  if (!h) return QLC_E_ARG;
+  if (!Q.lease_time) return 1;
+  char *t = dup_utf(env, time);
+  const int r = t ? Q.lease_time(h->core, t, strlen(t)) : QLC_E_ARG;
+  free(t);
+  jint res[1] = {r ? Q.detail(h->core) : 0};
+  set_ints(env, out, res, 1);
+  return r;
+}
+
 /* 18.4.7.1: how a lease attempt that brought no lease ended (QLC_ATTEMPT_UNREACHABLE 1, QLC_ATTEMPT_REFUSED 2) */
 static jint n_lease_attempt(JNIEnv *env, jclass c, jlong hp, jint outcome) {
   (void)c;
@@ -1365,6 +1384,7 @@ static const JNINativeMethod METHODS[] = {
     {"attestSig", "(JLjava/lang/String;[I)Ljava/lang/String;", (void *)n_attest_sig},
     {"leaseAccept", "(J[B[BLjava/lang/String;[J)I", (void *)n_lease_accept},
     {"refusalAccept", "(J[BLjava/lang/String;)I", (void *)n_refusal_accept},
+    {"leaseTime", "(JLjava/lang/String;[I)I", (void *)n_lease_time},
     {"leasePiece", "(J[B)I", (void *)n_lease_piece},
     {"leaseAttempt", "(JI)I", (void *)n_lease_attempt},
     {"leaseGrace", "(J[J)I", (void *)n_lease_grace},
@@ -1408,6 +1428,9 @@ static const JNINativeMethod METHODS[] = {
     {"streamBackend", "(J)I", (void *)n_stream_backend},
 };
 
+/* reference_jni.c: the open reader of the reference data's natives on ReferenceNative */
+int tj_register_reference(JNIEnv *env);
+
 TJ_EXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
   (void)reserved;
   JNIEnv *env = NULL;
@@ -1419,5 +1442,8 @@ TJ_EXPORT jint JNI_OnLoad(JavaVM *vm, void *reserved) {
   jclass c = (*env)->FindClass(env, CLASS);
   if (!c) return JNI_ERR;
   if ((*env)->RegisterNatives(env, c, METHODS, (jint)(sizeof METHODS / sizeof METHODS[0])) != 0) return JNI_ERR;
+  /* the reference reader's natives: an app whose shrinker removed ReferenceNative (it never reads the reference data)
+   * loads the Core all the same */
+  if (tj_register_reference(env) != 0) (*env)->ExceptionClear(env);
   return JNI_VERSION_1_6;
 }

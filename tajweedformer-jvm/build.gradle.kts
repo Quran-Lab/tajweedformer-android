@@ -44,8 +44,7 @@ tasks.withType<Test>().configureEach {
     // the shared 3.0 vectors (TJ_VECTORS_DIR: sdk_3.0.0/vectors of the contract; the tests that read them skip without
     // it, except the copies kept in src/test/resources), the 4.0 ones (TJ_VECTORS40_DIR: sdk_4.0.0/vectors, checked
     // byte for byte against the copies in src/sharedTest/resources), the error catalogue, and how many times
-    // SharingOffTest runs each of its cases (the shared file says 20; a race passes most single runs) and which; a
-    // qlab-api worktree (QLAB_API_DIR, branch sdk4-server) whose own events validator TelemetryEvents4Test runs, read-only;
+    // SharingOffTest runs each of its cases (the shared file says 20; a race passes most single runs) and which;
     // a protected test build of the Core's tools/make_test_build.py (TJ_CORE_TEST_BUILD) and a clip (TJ_CORE_CLIP, 16 kHz
     // float32) for CoreFlowTest's whole desktop flow
     for (k in listOf("TJ_VECTORS_DIR", "TJ_VECTORS40_DIR", "TJ_ERRORS_JSON", "TJ_REPEAT", "TJ_CASES", "QLAB_API_DIR", "TJ_CORE_TEST_BUILD", "TJ_CORE_CLIP")) {
@@ -53,7 +52,7 @@ tasks.withType<Test>().configureEach {
     }
     // bounded before it starts: one test JVM of at most 2 GB (maxHeapSize below), at most 4 workers on a shared
     // machine (the engine tests run one stream per process anyway), and a wall-clock limit for the whole task: the
-    // suite took 17 to 29 minutes on CI's heavy runner and 23 to 34 on infra under its memory caps (11-23), so 55
+    // suite takes up to about half an hour on a busy machine, so 55
     maxParallelForks = 1
     timeout.set(Duration.ofMinutes(55))
     // recitation sharing's codec tests: libtajweedformer_opus for this machine

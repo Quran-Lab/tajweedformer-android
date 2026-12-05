@@ -26,6 +26,8 @@ internal object CoreNative {
     /** [times]: exp, refresh_after. */
     @JvmStatic external fun leaseAccept(core: Long, lease: ByteArray, manifest: ByteArray, build: String, times: LongArray): Int
     @JvmStatic external fun refusalAccept(core: Long, body: ByteArray, apiKeyId: String): Int
+    /** Spec fix 17: qlc_lease_time when the Core has it (else 1, nothing called); [out]: the detail. */
+    @JvmStatic external fun leaseTime(core: Long, time: String, out: IntArray): Int
     @JvmStatic external fun leasePiece(core: Long, piece: ByteArray): Int
     /** 18.4.7.1: qlc_lease_attempt and qlc_lease_grace (out[0]: until). */
     @JvmStatic external fun leaseAttempt(core: Long, outcome: Int): Int
@@ -99,10 +101,16 @@ internal object CoreLibrary {
     @Volatile var loadError: String? = null
         private set
 
+    /** SDK 4.1.0: the JNI library is loaded (it also carries the reference data's open reader, contract section 43,
+     *  which needs no Core). */
+    @Volatile var jniLoaded: Boolean = false
+        private set
+
     val available: Boolean by lazy {
         try {
             val jni = System.getProperty("tajweedformer.library")
             if (jni != null) System.load(jni) else System.loadLibrary("tajweedformer_jni")
+            jniLoaded = true
             val core = System.getProperty("tajweedformer.core.library") ?: "libqlcore.so"
             when (val v = CoreNative.bind(core)) {
                 API_VERSION -> true

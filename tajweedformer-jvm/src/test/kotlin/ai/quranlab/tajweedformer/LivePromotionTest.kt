@@ -67,6 +67,11 @@ class LivePromotionTest : OpenChecked() {
         val nanAt: Int = -1,
         val throwAtChunk: Int = -1,
         val slowMs: Long = 0,
+        /** The push that makes this chunk sleeps [hangMs] first (an accelerator call that does not come back in time). */
+        val hangAtChunk: Int = -1,
+        val hangMs: Long = 0,
+        /** Every feed of the take's journal, of every stream, in order: this stream's [tag] and what it fed. */
+        val log: MutableList<String>? = null,
     ) : RawStream {
         val adv = 320 * rate / 1000
         val frame = 40 * rate / 1000
@@ -74,6 +79,21 @@ class LivePromotionTest : OpenChecked() {
         private var n = 0
         var made = 0
         @Volatile var closed = false
+        /** The recited journal fed from this stream: the chunks it had made then, and on which thread. */
+        val feeds = java.util.Collections.synchronizedList(ArrayList<Pair<Int, String>>())
+
+        /** The units appended to the journal from this stream, and on which thread. */
+        val appended = java.util.Collections.synchronizedList(ArrayList<Pair<List<Int>, String>>())
+
+        override fun fed() {
+            feeds.add(made to Thread.currentThread().name)
+            log?.add("$tag:stream")
+        }
+
+        override fun feedUnits(units: IntArray) {
+            appended.add(units.toList() to Thread.currentThread().name)
+            log?.add("$tag:units")
+        }
 
         override fun push(x: FloatArray, off: Int, n: Int): List<HeadValues> {
             if (this.n + n > buf.size) buf = buf.copyOf(maxOf(buf.size * 2, this.n + n))
@@ -82,6 +102,7 @@ class LivePromotionTest : OpenChecked() {
             val out = ArrayList<HeadValues>()
             while (this.n >= (made + 1) * adv) {
                 if (made == throwAtChunk) throw CoreException(Core.E_ENGINE, 0, "qlc_stream_push")
+                if (made == hangAtChunk) Thread.sleep(hangMs)
                 out.add(chunk(made++, 8))
                 if (slowMs > 0) Thread.sleep(slowMs)
             }
@@ -131,6 +152,7 @@ class LivePromotionTest : OpenChecked() {
         val rate: Int = 16_000,
         flag: Any? = null,
         acc: (Int) -> Stand = { r -> Stand(r, 1f) },
+        again: (Int) -> Stand = { r -> Stand(r, 2f) },
         constants: LiveConstants = LiveConstants.RELEASED,
         audio: ai.quranlab.tajweedformer.core.TakeAudio = ai.quranlab.tajweedformer.core.TakeAudio(),
     ) {
@@ -138,7 +160,7 @@ class LivePromotionTest : OpenChecked() {
         var late = false
         @Volatile var conditions = LiveConditions()
         val cpu = Stand(rate, 0f)
-        val eng = Eng({ acc(rate) }, { Stand(rate, 2f) })
+        val eng = Eng({ acc(rate) }, { again(rate) })
         val ends = ArrayList<LiveEnd>()
         val tallies = ArrayList<Map<String, Any?>>()
         val input = LiveInput().apply { source = "realtime" }
@@ -711,5 +733,108 @@ class LivePromotionTest : OpenChecked() {
     companion object {
         /** The stand-ins' word bar. */
         const val BAR = 3
+    }
+    /**
+     * The recited journal of a live-promoted take (the Apple SDK feeds only its CPU stream). Up
+     * to the swap the CPU stream feeds it; from the swap the accelerator's stream does, on the accelerator's thread
+     * (never the audio's), and its last feed covers the whole take: the take's units after the swap reach the journal.
+     */
+    @Test
+    fun theJournalIsFedFromTheAcceleratorAfterTheSwap() {
+        val p = pattern(40, setOf(24, 33))
+        val r = Rig()
+        r.run(p, readyAt = 10)
+        r.finish()
+        assertEquals(listOf(25), r.swaps)
+        val acc = r.eng.accs.single()
+        assertTrue("the accelerator's stream fed the journal after the swap", acc.feeds.isNotEmpty())
+        assertTrue("on the accelerator's thread: ${acc.feeds.map { it.second }.toSet()}", acc.feeds.all { it.second == "tajweedformer-npu" })
+        assertEquals("its last feed has every chunk of the take", 40, acc.feeds.last().first)
+        assertTrue("the CPU stream fed up to the swap only", r.cpu.feeds.isNotEmpty() && r.cpu.feeds.last().first <= 25 + 1)
+    }
+
+    /** CTC greedy units of tokens, from [prev] on: repeats collapsed, blanks (0) dropped. */
+    private fun units(tokens: List<Int>, prev: Int): List<Int> {
+        val out = ArrayList<Int>()
+        var last = prev
+        for (t in tokens) {
+            if (t != last && t != 0) out.add(t)
+            last = t
+        }
+        return out
+    }
+
+    /**
+     * After a replay that is not the whole take (a take over 30 s: the accelerator's stream holds
+     * the ring's last 30 s only), the accelerator's transcript never replaces the journal's, which would lose the take's
+     * start. The CPU stream's units stay up to the swap, and the accelerator's units of the chunks after the CPU stream's
+     * last fed chunk are appended, on the accelerator's thread.
+     */
+    @Test
+    fun aReplayThatIsNotExactKeepsTheCpuUnitsAndAppendsTheAcceleratorsAfter() {
+        val p = pattern(140, setOf(131, 135))
+        val r = Rig()
+        r.run(p, readyAt = 125, pieceMs = 320)
+        r.finish()
+        assertFalse(r.ends.single().exact)
+        assertEquals(listOf(132), r.swaps)
+        val acc = r.eng.accs.single()
+        assertTrue("the accelerator's transcript never replaced the journal's: ${acc.feeds}", acc.feeds.isEmpty())
+        val cpuThrough = r.cpu.feeds.last().first - 1
+        assertTrue("the CPU stream fed up to the swap: $cpuThrough", cpuThrough in 131..132)
+        assertTrue("on the accelerator's thread", acc.appended.isNotEmpty() && acc.appended.all { it.second == "tajweedformer-npu" })
+        val tokens = (cpuThrough + 1 until p.length).flatMap { expected(p[it]) }
+        assertEquals("the units of every chunk after the CPU's, once", units(tokens, expected(p[cpuThrough]).last()), acc.appended.flatMap { it.first })
+    }
+
+    /** After an exact replay the accelerator's transcript (the whole take) is the journal's from the swap on; nothing is
+     *  appended. */
+    @Test
+    fun anExactReplayFeedsTheAcceleratorsTranscript() {
+        val p = pattern(40, setOf(24, 33))
+        val r = Rig()
+        r.run(p, readyAt = 10)
+        r.finish()
+        assertTrue(r.ends.single().exact)
+        val acc = r.eng.accs.single()
+        assertTrue(acc.feeds.isNotEmpty())
+        assertTrue("nothing appended", acc.appended.isEmpty())
+    }
+
+    /**
+     * An accelerator call that does not come back in time fails over to the CPU (a deadline)
+     * after the swap; when it does come back, its stream feeds nothing: the failover's CPU stream is the journal's from
+     * then on.
+     */
+    @Test
+    fun aLateAcceleratorCallFeedsNothingAfterADeadlineFailover() {
+        val log = java.util.Collections.synchronizedList(ArrayList<String>())
+        val p = pattern(40, setOf(24, 33))
+        val r = Rig(acc = { rate -> Stand(rate, 1f, hangAtChunk = 30, hangMs = 4_000, log = log) }, again = { rate -> Stand(rate, 2f, log = log) })
+        r.run(p, readyAt = 10)
+        r.finish()
+        val again = r.eng.cpuAgain
+        assertNotNull("failed over", again)
+        assertTrue(r.eng.failovers.isNotEmpty())
+        val acc = r.eng.accs.single()
+        assertTrue("the hung call came back", r.runner.awaitAccelerator(10_000))
+        val until = System.currentTimeMillis() + 6_000
+        while (!acc.closed && System.currentTimeMillis() < until) Thread.sleep(20)
+        val firstCpu = log.indexOfFirst { it.startsWith("2.0") }
+        assertTrue("the failover's CPU stream fed: $log", firstCpu >= 0)
+        assertTrue("no accelerator feed after it: $log", log.drop(firstCpu).none { it.startsWith("1.0") })
+    }
+
+    /** A failover after the swap feeds from the CPU stream from there on. */
+    @Test
+    fun aFailoverAfterTheSwapFeedsFromTheCpuAgain() {
+        val p = pattern(40, setOf(24, 33))
+        val r = Rig(acc = { rate -> Stand(rate, 1f, throwAtChunk = 32) })
+        r.run(p, readyAt = 10)
+        r.finish()
+        val again = r.eng.cpuAgain
+        assertNotNull("failed over", again)
+        assertTrue("the CPU stream of the failover feeds", again!!.feeds.isNotEmpty())
+        assertEquals("with every chunk of the take at the end", 40, again.feeds.last().first)
     }
 }

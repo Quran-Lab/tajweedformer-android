@@ -8,7 +8,7 @@ import org.junit.Test
 import java.io.File
 import java.nio.file.Files
 
-/** Contract 34.6, 34.9.1 and 34.9.7: the closed `hosts` body as qlab-api reads it, the test's own reading. */
+/** Contract 34.6, 34.9.1 and 34.9.7: the closed `hosts` body as the server reads it, the test's own reading. */
 internal object HostsRules {
     private val BASE = setOf("role", "host", "files", "bytes", "requests", "unreachable", "hedged", "slow_switches", "ttfb_ms", "kbps")
     private val OPTIONAL = setOf("fail", "proto", "day_first", "moves", "outcome")

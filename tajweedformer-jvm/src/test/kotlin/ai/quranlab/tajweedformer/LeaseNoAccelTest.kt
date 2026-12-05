@@ -223,7 +223,7 @@ class LeaseNoAccelTest : OpenChecked() {
 
     /**
      * 21.6 item 4 on 4.0.1's own file: `accel_401_lease_no_accel.json` is what 4.0.1's code wrote (run once on its
-     * sources, 3fe2f10 plus the 4.0.1 NoWaitTest commit 4f30872, through Recognizer.promote with a host whose prepare
+     * sources, through Recognizer.promote with a host whose prepare
      * throws QLC_E_LEASE / QLC_D_LEASE_NO_ACCEL): a key never tried, and a key that had passed, both left `waiting`. After
      * the migration both are pending (no entry) and a verdict of another reason stays.
      */
@@ -245,7 +245,7 @@ class LeaseNoAccelTest : OpenChecked() {
 
     /**
      * SDK 4.0.5 (ACCEL_40 21.2, 21.6 item 1): the state is counted under `not_attested`, the 19th reason, behind
-     * [Promo.sendNotAttested] (on: the server takes it since 2026-11-23); switched off it is counted as `denylist`, as
+     * [Promo.sendNotAttested] (on: the server takes it); switched off it is counted as `denylist`, as
      * 4.0.2 to 4.0.4 counted it. Either way one count, at the download stage.
      */
     @Suppress("UNCHECKED_CAST")
@@ -302,8 +302,10 @@ class LeaseNoAccelTest : OpenChecked() {
                 assertEquals(TajweedBackend(TajweedBackend.Kind.CPU, "cpu", TajweedBackend.Stage.CPU, "not_attested"), m.backend)
                 assertEquals(m.backend, c!!.diagnose().backend)
                 assertTrue("no program while the lease allows none", kit.served.requests.none { it.path == kit.program })
-                // a lease with bit 3 at the next refresh: the reason goes
+                // a lease with bit 3 at the next refresh: the reason goes (SDK 4.1.0: a lease due at once is held to its
+                // schedule, the floor at least: the SDK's clock moves past it first)
                 kit.leaseFlags = 8
+                kit.stub.skewMs += ai.quranlab.tajweedformer.core.LeaseClient.FLOOR_MS + 1_000
                 c!!.tick()
                 waitFor { m.backend.reason == null }
                 assertEquals(TajweedBackend(TajweedBackend.Kind.CPU, "cpu", TajweedBackend.Stage.CPU), m.backend)

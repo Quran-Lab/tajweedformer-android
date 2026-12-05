@@ -395,7 +395,7 @@ internal class Endpoints(
 }
 
 /**
- * Contract 28.12 (SDK 4.0.5, 2026-11-28): the hedged connect of one request, as a plan of what to do at each event, with
+ * Contract 28.12 (SDK 4.0.5): the hedged connect of one request, as a plan of what to do at each event, with
  * no thread and no clock of its own: the vectors replay it on theirs (`endpoints_40.json` `hedges`, kind `connect`), and
  * [HedgedConnects] runs it on the network. Times are ms from the request's start.
  *
@@ -552,6 +552,12 @@ internal class HedgedConnects(
     private val made = java.util.concurrent.ConcurrentHashMap<String, Preconnected>()
     private val steps = ArrayDeque<Step>()
     @Volatile private var closed = false
+    // SDK 4.1.0: everything [init]'s first connect thread can touch is set before [init] starts it. Declared below it
+    // (4.0.5), a connect that ended before the constructor ran on met a null lock: a NullPointerException on a daemon
+    // thread, which ends an Android app (a developer's crash report)
+    private val lock = Any()
+    private val slowerHosts = ArrayList<String>()
+    @Volatile private var abortTold = false
 
     init {
         apply(plan.begin(0))
@@ -599,7 +605,10 @@ internal class HedgedConnects(
             synchronized(lock) {
                 if (closed && r is Preconnected) r.close() else events.put(h to r)
             }
-        }, "tajweedformer-connect-race").apply { isDaemon = true }.start()
+        }, "tajweedformer-connect-race").apply { isDaemon = true }.also { t ->
+            t.start()
+            startedForTests?.invoke(t)
+        }
     }
 
     /** What the request does next: blocks until a host carries it, a host failed, or nothing is left. */
@@ -661,11 +670,6 @@ internal class HedgedConnects(
     /** The hosts whose attempt was still connecting when the request ended (closed now). */
     val slower: List<String> get() = slowerHosts
 
-    private val slowerHosts = ArrayList<String>()
-
-    private val lock = Any()
-    @Volatile private var abortTold = false
-
     private fun closeAll() {
         synchronized(lock) { closed = true }
         for ((_, p) in made) p.close()
@@ -684,6 +688,10 @@ internal class HedgedConnects(
     }
 
     companion object {
+        /** A test's hook on each connect thread just started (on the thread that started it, the constructor's for the
+         *  first host): it may wait for that thread, so a connect that ends during the construction is not left to luck. */
+        @Volatile internal var startedForTests: ((Thread) -> Unit)? = null
+
         /** 24.3's reason of an attempt that did not connect. */
         fun reasonOf(e: Throwable): String = when {
             ErrorRules.connectTimedOut(e) -> "connect_timeout"

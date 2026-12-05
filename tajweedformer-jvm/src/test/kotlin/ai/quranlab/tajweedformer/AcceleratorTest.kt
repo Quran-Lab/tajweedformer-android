@@ -76,7 +76,7 @@ class AcceleratorTest : OpenChecked() {
         r.end(k, AcceleratorRecords.PASSED)
         assertTrue(AcceleratorRecords(File(d, "accel.json")).passed(k))
         // the process ends during a prepare, twice: the third start does not try again, and the records do not call it a
-        // failure of the build (Stage B: the caller holds it as a transient verdict, AcceleratorDispatchTest)
+        // failure of the build (the caller holds it as a transient verdict, AcceleratorDispatchTest)
         val k2 = "b:npu:exynos2600:c16_l64"
         assertTrue(r.begin(k2))
         assertTrue(AcceleratorRecords(File(d, "accel.json")).begin(k2))

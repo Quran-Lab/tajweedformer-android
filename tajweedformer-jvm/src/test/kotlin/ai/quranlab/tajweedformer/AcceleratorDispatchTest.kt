@@ -27,7 +27,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
- * Stage B's NPU follow-ups of a device lab's Pixel 10 run:
+ * The NPU path on a Pixel 10 (Tensor G5):
  * 1. the vendor's dispatch library: LiteRT lists a folder of files for it, and AGP's default packaging leaves the app's
  *    `nativeLibraryDir` empty, so the SDK resolves the folder itself ([DispatchLibrary]);
  * 2. a golden test that fails in the runtime (the program's first push, `qlc_stream_push: engine`) is a transient
@@ -145,7 +145,7 @@ class AcceleratorDispatchTest : OpenChecked() {
     }
 
     /**
-     * Stage B (11-18): LiteRT is the app's to add, not a dependency of the AAR. Without its runtime the NPU path is
+     * LiteRT is the app's to add, not a dependency of the AAR. Without its runtime the NPU path is
      * inert before anything is resolved, copied or fetched; with it, where the linker finds it (extracted, or stored
      * in the base APK or a split, as an app that adds `com.google.ai.edge.litert:litert` gets it), the path goes on.
      */
@@ -242,7 +242,7 @@ class AcceleratorDispatchTest : OpenChecked() {
     @Test
     fun aProgramThatCannotBePromotedIsNotDownloaded() {
         val records = AcceleratorRecords(File(temp(), "accel.json"))
-        // no self-test set: the golden test has nothing to run (a device lab's test build 96200d23)
+        // no self-test set: the golden test has nothing to run
         val bare = build(selftest = false)
         val c = choose(bare, records)
         assertTrue(c.files.isEmpty())
@@ -299,8 +299,8 @@ class AcceleratorDispatchTest : OpenChecked() {
 
     @Test
     fun aConfigRuleKeepsTheNpuOffBeforeAnythingIsFetched() {
-        // Quran Lab keeps the Tensor NPU off for SDK 4.0 (accel_deny): nothing fetched, the dispatch library not even
-        // looked for, said as `denylist`, and never held (the next config without the rule brings it back)
+        // the signed config keeps the Tensor NPU off for SDK 4.0 (accel_deny): nothing fetched, the dispatch library
+        // not even looked for, said as `denylist`, and never held (the next config without the rule brings it back)
         val m = build()
         val records = AcceleratorRecords(File(temp(), "accel.json"))
         var resolved = 0
@@ -336,7 +336,7 @@ class AcceleratorDispatchTest : OpenChecked() {
     @Test
     fun aFirmwareTheCoreRefusesIsKnownBeforeTheDownload() {
         // the Core checks the firmware before any installed file: QLC_D_ACCEL_FIRMWARE at once on the Pixel 10 family's
-        // launch firmware, QLC_E_STORAGE ("not installed") elsewhere (a device lab's Pixel 10 Pro fetched 121 MB first)
+        // launch firmware, QLC_E_STORAGE ("not installed") elsewhere (a Pixel 10 Pro would otherwise fetch 121 MB first)
         val launch = Host(prepare = { throw CoreException(Core.E_ENGINE, Core.D_ACCEL_FIRMWARE, "qlc_accel_prepare") })
         assertTrue(AcceleratorGate.firmwareRefused(launch, "npu:tensor_g5", "/x"))
         val elsewhere = Host(prepare = { throw CoreException(Core.E_STORAGE, 0, "qlc_accel_prepare") })
@@ -436,7 +436,7 @@ class AcceleratorDispatchTest : OpenChecked() {
         val e = records.entry(key)!!
         assertEquals(AcceleratorRecords.UNSUPPORTED, e["state"])
         assertEquals("apk:aaaaaaaa:579024", e["dispatch"])
-        assertFalse("not off for good (11-18 it was)", records.blocked(key))
+        assertFalse("not off for good (an earlier version blocked it)", records.blocked(key))
         // the same library, SDK and OS: not tried again at the next start
         val same = Host()
         assertNull(run(same, plan(), waitMs = 500))

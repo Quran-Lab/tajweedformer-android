@@ -16,6 +16,7 @@
  * The flow (18.4.1):
  *   qlc_create(platform, saved state)
  *   qlc_lease_ask(challenge, build)            -> the `core` object and install_sig of POST /v1/model-key
+ *   qlc_lease_time(time)                       the answer's signed server time: the Core's clock (18.4.7.3)
  *   qlc_lease_accept(lease, manifest, build)   -> exp, refresh_after; the state is saved through save_state
  *   qlc_lease_attempt(outcome)                 an attempt that brought no lease: unreachable or refused (18.4.7.1)
  *   qlc_install(manifest, path)  per file      CDN form -> device form, the plaintext SHA-256 checked once
@@ -125,8 +126,10 @@ typedef struct qlc_platform {
   /* clocks and randomness */
   int64_t (*wall_ms)(void *user);
   /* time since this boot, counting time asleep (GetTickCount64 or QueryInterruptTime on Windows, CLOCK_BOOTTIME or
-   * elapsedRealtime on Linux and Android, mach_continuous_time on Apple; never QueryUnbiasedInterruptTime or a
-   * clock that stops in suspend, which would let a lease outlive real time); boot_id names the boot */
+   * elapsedRealtime on Linux and Android, mach_continuous_time on Apple, performance.now() in the web frame; never
+   * QueryUnbiasedInterruptTime or a clock that stops in suspend, which would let a lease outlive real time). From
+   * spec fix 17 boot_id is not read (write anything, or nothing): a counter that goes back is a reboot, and the Core
+   * also reads the OS's counter itself where it can (18.4.7) */
   int64_t (*boot_ms)(void *user, uint8_t boot_id[32]);
   int (*random)(void *user, void *buf, size_t len);
   /* the install key store (18.4.2): one of agree or decrypt_rsa, and sign */
@@ -164,7 +167,8 @@ QLC_API const char *qlc_notice(void);  /* the notice at the top of this file */
 
 /* state: what save_state last stored, or NULL on a first start. A state that does not open (another device,
  * damaged, or another release on a platform without state_seal) is ignored: the Core starts without a lease. A state
- * that opens gives back the clock's anchor and floor, the stop and the usage always, and the lease only when it was
+ * that opens gives back the clock's anchor (a state of spec fix 17 or later; an earlier one's clock may have run ahead,
+ * so the next lease or signed time anchors it), the stop and the usage always, and the lease only when it was
  * saved by this release for this install key and is not older than the platform's counter (an older one: signal 64). */
 QLC_API qlc_core *qlc_create(const qlc_platform *platform, const uint8_t *state, size_t state_len, int *status);
 QLC_API void qlc_destroy(qlc_core *c);
@@ -175,19 +179,34 @@ QLC_API int qlc_detail(const qlc_core *c); /* the refusal code behind the last n
 QLC_API int qlc_set_site(qlc_core *c, const char *site_origin);
 
 /* ---- the lease (18.4.4 to 18.4.10) ---- */
-/* The `core` object of the request as JSON ({"release", "target", "proof", "signals"}) and install_sig (base64url
- * of the key store's signature over "quranlab-lease-ask 1\n" challenge "\n" build "\n"). The challenge is kept for
- * qlc_refusal_accept. */
+/* The `core` object of the request as JSON ({"release", "target", "proof", "signals", "piece", "clock"}; send it as
+ * it is, every field) and install_sig (base64url of the key store's signature over "quranlab-lease-ask 1\n" challenge
+ * "\n" build "\n"). The challenge is kept for qlc_refusal_accept. `clock` (spec fix 17) is the Core's clock record
+ * with a new nonce, which the proof (version 3) covers: core_cap of 256 is enough. */
 QLC_API int qlc_lease_ask(qlc_core *c, const char *challenge, const char *build_hex, char *core_json, size_t core_cap,
                           char *install_sig, size_t sig_cap);
 /* install_sig of POST /v1/attest (18.4.3, contract 7c7107c): base64url of the key store's signature over
  * "quranlab-attest 1\n" <challenge, or "-" when NULL (a web page session)> "\n" <install hash, 64 lowercase hex> "\n" */
 QLC_API int qlc_attest_sig(qlc_core *c, const char *challenge, char *install_sig, size_t sig_cap);
+/* The server's signed time (18.4.7.3, spec fix 17): the `time` field of a lease route answer (and of the attest
+ * route's, after qlc_clock_ask), handed over before qlc_lease_accept of the same answer, always. The Core verifies it
+ * with its pinned keys. When it names the nonce of this Core's last ask (qlc_lease_ask or qlc_clock_ask, at most 300 s
+ * before on the Core's counters, once), the Core's clock is set to the server's time, forwards or backwards: a clock
+ * that ran ahead or behind is repaired at every online lease. Any other verified time only moves the clock forward.
+ * QLC_OK (detail 0 set, QLC_D_TIME_STALE forward only), QLC_E_LEASE (QLC_D_TIME_FORMAT, _SIGNATURE, _INSTALL: nothing
+ * changes), QLC_E_ARG. Never an error the app sees: report it silently and go on with the answer. */
+#define QLC_CLOCK_ANCHOR 1 /* this Core has qlc_lease_time and qlc_clock_ask (spec fix 17) */
+enum { QLC_D_TIME_FORMAT = 1, QLC_D_TIME_SIGNATURE = 2, QLC_D_TIME_INSTALL = 3, QLC_D_TIME_STALE = 4 };
+QLC_API int qlc_lease_time(qlc_core *c, const char *time, size_t n);
+/* The clock record with a new nonce (base64url, 48 characters and a NUL; cap at least 49) for a route other than the
+ * lease route whose answer carries `time` (the web frame's attest at each page load, 18.4.9). */
+QLC_API int qlc_clock_ask(qlc_core *c, char *clock, size_t cap);
 /* The binary lease of the answer, for the build and signed manifest the SDK asked it for. */
 QLC_API int qlc_lease_accept(qlc_core *c, const uint8_t *lease, size_t n, const char *manifest, size_t manifest_len,
                              const char *build_hex, int64_t *exp, int64_t *refresh_after);
 /* A refusal body of the lease route. A verified signed stop (18.4.10) clears the lease and removes the model's files
- * (now, or when the open model closes): QLC_E_STOPPED. Anything else: QLC_OK and nothing changes. */
+ * (now, or when the open model closes): QLC_E_STOPPED. Anything else: QLC_OK and nothing changes. A `time` in the
+ * body is taken first, as qlc_lease_time takes it. */
 QLC_API int qlc_refusal_accept(qlc_core *c, const char *body, size_t n, const char *api_key_id);
 /* The weekly data piece a lease answer may carry (18.6.7): data, signed by a pinned key; refused unsigned (nothing
  * changes). Hand it over right after qlc_lease_accept of the same answer, always: the Core keeps it pending (in its
@@ -204,11 +223,11 @@ QLC_API int qlc_lease_piece(qlc_core *c, const uint8_t *piece, size_t n);
  * model open waits, a 5xx, a 429, a redirect, a 4xx that is not the API's, a 2xx that is not a lease the Core accepts).
  * A verified stop is qlc_refusal_accept's, as before. The Core keeps both, per lease, in its saved state; a lease
  * accepted clears them. Past exp, the lease opens (qlc_model_open, qlc_accel_prepare, qlc_recited_index, the
- * reference data) while exp <= now < exp + 86400 on the Core's clock, an attempt since the lease ended unreachable and
- * none ended refused. One grace per lease; qlc_tick's valid stays now < exp, so the refresh goes on.
+ * reference data) for a bounded time after exp on the Core's clock (18.4.7.1), an attempt since the lease ended
+ * unreachable and none ended refused. One grace per lease; qlc_tick's valid stays now < exp, so the refresh goes on.
  * qlc_lease_attempt: QLC_OK, QLC_E_NEEDS_CONNECTION without a lease, QLC_E_STOPPED after a verified stop, QLC_E_ARG.
  * qlc_lease_grace: 1 while the lease is in its grace, else 0 (QLC_E_ARG for NULL); *until (may be NULL) gets
- * exp + 86400 while a lease is held, else 0. */
+ * the end of that time while a lease is held, else 0. */
 enum { QLC_ATTEMPT_UNREACHABLE = 1, QLC_ATTEMPT_REFUSED = 2 };
 QLC_API int qlc_lease_attempt(qlc_core *c, int outcome);
 QLC_API int qlc_lease_grace(qlc_core *c, int64_t *until);

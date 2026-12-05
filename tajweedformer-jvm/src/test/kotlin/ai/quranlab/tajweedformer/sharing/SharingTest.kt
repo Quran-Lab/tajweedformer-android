@@ -23,7 +23,7 @@ import java.security.MessageDigest
 
 /**
  * The Swift SDK's SharingTests on the JVM: whole sessions through the observer hooks the recognizer
- * calls, the outbox against [StubQlab] (qlab-api and the upload storage on 127.0.0.1), plus the consent state machine,
+ * calls, the outbox against [StubQlab] (the API and the upload storage on 127.0.0.1), plus the consent state machine,
  * the device-key deletion, and since 2.0.1 the adaptive bitrate, the app's own wording and own UI.
  */
 class SharingTest : OpenChecked() {
@@ -479,7 +479,7 @@ class SharingTest : OpenChecked() {
             "\"changes\":1,\"deletedBelow\":0,\"deletionUnfinished\":false}"
 
     /**
-     * Contract 26.1 item 4 and 26.4 (never re-ask consent, Quran Lab's permanent rule): a yes SDK 3.x recorded on its
+     * Contract 26.1 item 4 and 26.4 (never re-ask consent, a permanent rule): a yes SDK 3.x recorded on its
      * guardian sheet is a yes like any other. 4.0 reads the state as granted: no ask (neither the SDK's own moment, nor
      * the app's ask(), nor a later day), every take is shared under the version agreed to, and `guardian` is written back
      * unchanged, in its place, by every write 4.0 makes (takes counted, the switch off and on again, a new process).
