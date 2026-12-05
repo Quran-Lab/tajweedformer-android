@@ -17,7 +17,7 @@ internal object ShareAsk {
     const val HOUR_MS = 3_600_000L
     const val DAY_MS = 86_400_000L
     const val MINUTE_MS = 60_000L
-    /** Quran Lab's permanent rule (11-10): three asks per install, ever. No config raises it. */
+    /** A permanent rule: three asks per install, ever. No config raises it. */
     const val HARD_MAX_ASKS = 3
     /** 20.6: an ask decided at a take's end is presented after this long with no new take. */
     const val SETTLE_MS = 3_000L

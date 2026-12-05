@@ -28,6 +28,10 @@ internal class ModelHost(
     /** A take started and ended (the recited count of the Core's journal, SPEC 17.1): the take's Session, and at its
      *  end whether it finished with its Heads. */
     val takeStarted: (TajweedSession) -> Unit = {},
+    /** Contract 44.7 item 2: a take is starting (reserved, before any of its Core work): an update's
+     *  window ends, and the take goes on once the build in use's lease is back. Suspends (never blocks the caller's
+     *  thread) and is cancellable. */
+    val takeStarting: suspend () -> Unit = {},
     val takeEnded: (TajweedSession, Boolean) -> Unit = { _, _ -> },
     /** The app reported where the learner recited in a take (SPEC 6.3, 17.9): held with the take until it is counted. */
     val recited: (TajweedSession, RecitedReport) -> Unit = { _, _ -> },
@@ -41,6 +45,10 @@ internal class ModelHost(
      *  then says the reason `not_attested`. */
     val notAttested: () -> Boolean = { false },
     val onClose: (TajweedModel) -> Unit = {},
+    /** SDK 4.1.0: the install's stored reference packs and their fetch; null: none (tests). */
+    val packs: ReferencePacks? = null,
+    /** The pack the signed config in force names (43.3), or null. */
+    val referencePack: () -> ReferencePackSpec? = { null },
 )
 
 /**
@@ -104,14 +112,22 @@ public class TajweedModel internal constructor(
     public val calibration: TajweedCalibration? get() = folder.calibration
 
     /**
-     * The expected units of each ayah, read-only data; null when this build has none. SDK 4.0: an encrypted build's
+     * The reference data of each ayah, read-only data; null when this build has none. SDK 4.0: an encrypted build's
      * reference table is read by the Quran Lab Core from its device form (R3), at the first lookup, under the lease.
+     * SDK 4.1.0: also when the signed config names a public pack for the model's tokens, or a pack with
+     * the model's tokens is stored on the device: then [TajweedReference.words], [TajweedReference.crossAyah] and
+     * [TajweedReference.names] read it.
      */
-    public val reference: TajweedReference? = ModelProfile.reference(folder.manifest).takeIf { it.isNotEmpty() }?.let { files ->
+    public val reference: TajweedReference? = ModelProfile.reference(folder.manifest).let { files ->
+        val tokens = folder.manifest.tokensSha256
+        val packs = host.packs
+        val packed = packs != null && tokens.isNotEmpty() && (host.referencePack()?.tokensSha256 == tokens || packs.storedFor(tokens) != null)
+        if (files.isEmpty() && !packed) return@let null
         val b = folder.protected
-        TajweedReference(files, folder.dir, host.store, folder.manifest.tokensSha256,
+        TajweedReference(files, folder.dir, host.store, tokens,
             installed = b?.let { pb -> { files.all { pb.installed(it) } } },
-            table = b?.let { { coreReference() } })
+            table = if (files.isEmpty()) null else b?.let { { coreReference() } },
+            packs = packs, named = host.referencePack)
     }
 
     /** The reference data of the open model (the Core's), looked up on the engine's thread. */
@@ -245,6 +261,9 @@ public class TajweedModel internal constructor(
     private fun release() = synchronized(lock) { starting = false }
 
     private suspend fun start(options: TajweedSessionOptions, sampleRate: Int, listening: Boolean): TajweedSession {
+        // an update's window ends and its put-back completes before the take's Core work (the engine's
+        // reopen, the accelerator, the stream), without blocking the caller's thread
+        host.takeStarting()
         val context = Recognizer.resolveContext(folder, options.context, host.configContext())
         // SDK 4.0.3: an open that meets another Client's model in the Core waits for it with delay, at most
         // OpenWait.MS ([ai.quranlab.tajweedformer.core.OpenWait])
@@ -293,6 +312,24 @@ public class TajweedModel internal constructor(
         try { recognizer?.promoteAgain() } catch (_: Exception) {}
     }
 
+    /**
+     * SDK 4.1.0: one chunk of silence through the engine that is loaded, the last step of an update's trial open
+     * (TajweedClient): every value it gives is finite, else the build is not one to run takes on. On the engine's thread;
+     * no take, nothing counted. Throws `engine_failed` otherwise.
+     */
+    internal fun warmChunk() {
+        val r = recognizer ?: throw RecognizerException.SessionClosed()
+        r.onEngineBlocking { e ->
+            val n = maxOf(1, e.chunkMs * r.engineRate / 1000)
+            e.createStream().use { s ->
+                val out = s.pushAudio(FloatArray(n), 0, n) + s.finish()
+                for (h in out) for (head in h.available) h[head]?.let { v ->
+                    if (v.any { !it.isFinite() }) throw RecognizerException.EngineFailed("the warm chunk gave a value of ${head.key} that is not finite")
+                }
+            }
+        }
+    }
+
     /** The context of the engine that is loaded (the last Session's, or the one the Model was opened with). */
     internal fun contextInForce(): String? = recognizer?.context
 
@@ -305,8 +342,8 @@ public class TajweedModel internal constructor(
         synchronized(lock) { open }?.background()
     }
 
-    /** Whether a take is open (the minute tick of send points and the lease refresh keeps going while one is). */
-    internal val sessionOpen: Boolean get() = synchronized(lock) { open != null }
+    /** Whether a take is open or starting (reserved: an update's window never starts beside it). */
+    internal val sessionOpen: Boolean get() = synchronized(lock) { open != null || starting }
 
     /** Ends the open Session (as `cancel()`), releases the engine and any accelerator. The files stay on disk. */
     override fun close() {
@@ -343,7 +380,7 @@ public class TajweedModel internal constructor(
                 if (c in folder.availableContexts) c else folder.availableContexts.first()
             }
             val rec = openRecognizer(folder, host, ctx)
-            // Gate C (SDK 4.0.1): the engine is open in the Core; it is the Model's, or it is closed, never dropped
+            // SDK 4.0.1: the engine is open in the Core; it is the Model's, or it is closed, never dropped
             return try {
                 TajweedModel(rec.model, host, rec)
             } catch (t: Throwable) {

@@ -42,7 +42,10 @@ class PublicContractTest : OpenChecked() {
             // SDK 4.0 (SPEC 17.9): the app's judgement of a recited range
             "RecitedOutcome",
             // SDK 4.0.2 (ERRORS_40.md 24.13): the cause on the app's error, `TajweedError.errorCause`
-            "TajweedErrorCause")
+            "TajweedErrorCause",
+            // SDK 4.1.0 (REFERENCE_FULL.md 43.6): the whole reference data's records and their enums
+            "TajweedReferenceWord", "TajweedReferenceUnitFlags", "TajweedReferenceMadd", "TajweedReferenceForm", "TajweedReferenceCrossAyah",
+            "TajweedMaddClass", "TajweedMaddKind", "TajweedFormStart", "TajweedFormEnd", "TajweedFormMode")
         // the sharing UI components: the Views' theme and settings rows, the Compose style
         val ui = listOf("SharingTheme", "SharingSettingsView", "SharingStyle")
         assertEquals((naming + ui).sorted(), found)
@@ -78,8 +81,11 @@ class PublicContractTest : OpenChecked() {
             }
         }
         assertEquals("public declarations that name the scorer", emptyList<String>(), hits)
-        // the JNI layer calls no scoring, result or settings function of the engine (the 3.0 engine has none)
-        val jni = File(root, "native").walkTopDown().filter { it.isFile && (it.extension == "c" || it.extension == "h") && "third_party" !in it.path }
+        // the JNI layer calls no scoring, result or settings function of the engine (the 3.0 engine has none). SDK 4.1.0:
+        // native/reference is the engine's open reader vendored unchanged (its header's history names the 2.x calls it
+        // replaced; Reference43Test pins its bytes), and reference_jni.c, which calls it, is checked here
+        val jni = File(root, "native").walkTopDown().filter { it.isFile && (it.extension == "c" || it.extension == "h") && "third_party" !in it.path &&
+            it.parentFile.name != "reference" }
             .flatMap { f -> Regex("zf_tajweed_(score|result|config|expected)\\w*").findAll(f.readText()).map { "${f.name}: ${it.value}" } }.toList()
         assertEquals(emptyList<String>(), jni)
         assertTrue("the scorer's own native build is gone", !File(root, "native/scorer").exists())

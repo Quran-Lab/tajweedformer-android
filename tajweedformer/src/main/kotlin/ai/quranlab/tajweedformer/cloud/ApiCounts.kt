@@ -8,8 +8,7 @@ package ai.quranlab.tajweedformer.cloud
 internal object ApiCounts {
     /**
      * The hold switch of 37.6 item 1: off, `api` and `ready` are counted and kept, never sent (the body is a closed
-     * object: a field the server does not take refuses the whole delta). On: qlab-api takes both since 2026-11-23
-     * 13:55Z (4757fd5, checked live).
+     * object: a field the server does not take refuses the whole delta). On: the server takes both.
      */
     @Volatile @JvmField var send: Boolean = true
 

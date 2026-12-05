@@ -216,7 +216,7 @@ public class TajweedSession internal constructor(
         val heads = guard { result.await() }
         // a take that ended by itself (the end of a clip, silence) is ended on its own coroutine, which completes the
         // result and only then lets go of the Model: wait for that, so the next take started right after finish()
-        // never finds this one still open (Stage B, a device lab: session_open on back-to-back clip takes)
+        // never finds this one still open (else back-to-back clip takes failed with session_open)
         released.await()
         return heads
     }
@@ -237,12 +237,14 @@ public class TajweedSession internal constructor(
 
     /**
      * Where the learner recited, for the app's own statistics at sdk.quranlab.ai: ayahs [ayahFrom] to [ayahTo] of
-     * [surah] in this take. SDK 4.0 counts the recited ayahs of each take by itself (SPEC 17.1); this report is the
-     * fallback, used only for a take the SDK could not place, so a take is never counted twice.
+     * [surah] in this take. The SDK finds the recited ayahs of a take by itself (SPEC 17.1) when the app does not say;
+     * a take the app reports is counted from this report, and the SDK does not search it (one search of the ayahs per
+     * take at most). A take is never counted twice.
      *
      * When the app judged the recitation, [outcome] says how for the whole range and [perAyah] for single ayahs of it
      * (it wins over [outcome] for those): the SDK counts them as the app's own judgement (SPEC 17.9); it never judges a
-     * recitation itself. Counts only (per surah per day): never text, audio, times or ayah numbers, and never part of a
+     * recitation itself. Counts only: the app's reports per surah per day; the takes the SDK placed itself also per
+     * ayah per day (how many takes held each ayah). No text, audio or times, no user or device id, and never part of a
      * shared recording. One report per take: during the take a second one replaces the first; after the take ended,
      * a report counts only when the take had none, and the first such one is kept. It may come until the take is
      * counted: when the next take starts, the app goes to the background, or 30 seconds after the end, whichever is

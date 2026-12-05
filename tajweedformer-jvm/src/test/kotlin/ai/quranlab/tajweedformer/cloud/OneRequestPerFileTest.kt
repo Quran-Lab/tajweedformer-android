@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * resume, from the cut, with `If-Range`. Then what 4.0.1 left on the device (a part written in 8 MiB ranges with its
  * map) is completed, never thrown away.
  *
- * The same class was run on the 4.0.1 code (the sources of 4f30872, which are 4.0.1's): see `before` in each test.
+ * The same class was run on the 4.0.1 code: see `before` in each test.
  */
 class OneRequestPerFileTest : OpenChecked() {
     private val dirs = ArrayList<File>()

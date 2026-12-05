@@ -100,7 +100,9 @@ From 4.0 the model is usable only through the SDK. What changes, and what an app
   Quran Lab's signed config names its project number. The private keys never leave the Keystore.
 - **The lease.** The model opens under a lease Quran Lab signs for this install, this build and this release of the
   Core. The first run needs a connection; after that the model works offline, and the SDK keeps itself up to date in
-  the background when the phone is online. `needs_connection` from `client.model()` means the SDK needs to reach Quran
+  the background when the phone is online. A newer build of the model downloads while the one on the device keeps
+  working, and `client.model()` takes it at a later open, only once it has opened and run on the phone: an update never
+  leaves the app without a model that opens. `needs_connection` from `client.model()` means the SDK needs to reach Quran
   Lab to continue (`errorCause.needs` says why: `model`, the model's files are not on the device yet, or `lease`, the
   model is on the device and needs Quran Lab's answer to open); a server's error is `download_failed`. A refusal from Quran Lab is final; a `503 lease_unavailable`
   is never a refusal: the SDK asks again later, never sooner than its `Retry-After`. A Model that is open keeps running until the app
@@ -138,7 +140,7 @@ hands out its weights or keys. The SDKs around it are open source.
 | [tajweedformer-android](https://github.com/Quran-Lab/tajweedformer-android) | Kotlin SDK (AAR), the exact CPU engine on every phone | Android 8.0+ on arm64-v8a and armeabi-v7a | Maven Central `ai.quranlab:tajweedformer:4.0.5` |
 | [tajweedformer-apple](https://github.com/Quran-Lab/tajweedformer-apple) | Swift SDK: Neural Engine (CoreML) with the exact CPU engine as fallback | iOS 15+, macOS 12+, Apple silicon | SwiftPM, `from: "4.0.5"`, product `TajweedFormer` |
 | [tajweedformer-web](https://github.com/Quran-Lab/tajweedformer-web) | Web SDK: a hosted loader, and the engine in Quran Lab's frame on your page | Browsers, and Node for desktop apps | `<script src="https://web.quranlab.ai/4/loader.js">`, or `npm install @quran-lab/tajweedformer` |
-| [tajweedformer-c](https://github.com/Quran-Lab/tajweedformer-c) | C library and CLI | Windows, Linux (x86-64) | CMake `FetchContent`, tag 4.0.3 |
+| [tajweedformer-c](https://github.com/Quran-Lab/tajweedformer-c) | C library and CLI | Windows, Linux (x86-64) | CMake `FetchContent`, tag 4.1.0 |
 | [tajweedformer-flutter](https://github.com/Quran-Lab/tajweedformer-flutter) | Flutter plugin over the Android and Apple SDKs | Android and iOS | pub.dev, `flutter pub add quranlab_tajweedformer` |
 
 The model is Quran-Lab/tajweedformer-v4 (`sdk/v4.0`), encrypted end to end, hosted by Quran Lab and served by
@@ -156,7 +158,7 @@ dependencyResolutionManagement { repositories { google(); mavenCentral() } }
 dependencies { implementation("ai.quranlab:tajweedformer:4.0.5") }
 ```
 
-
+Maven Central serves 4.0.5 today. 4.1.0 follows there once it is released; the quick start below is the same for both.
 
 The AAR carries the Quran Lab Core (`libqlcore.so`) and depends on LiteRT 2.2.0, kept for NPU builds; at 4.0's launch
 every phone runs the Core's CPU engine. Then add your app's signing certificates on your Android key's page at
@@ -506,7 +508,7 @@ rest of this section is how an NPU build is used once one is served, on the phon
 2500 and 2600, as in 3.x) is prepared by the Core from its own memory (`qlc_accel_prepare`: LiteRT's buffer call over
 the decrypted program), on a background thread after the model opens; the golden test then runs the build's self-test
 clips on it and on the CPU and compares them with the build's signed tolerance, once per build on the device, and
-promotes it only when its median chunk time is not slower than the CPU engine's on the same device (a device lab's
+promotes it only when its median chunk time is not slower than the CPU engine's on the same device (a
 Pixel 10 ran the NPU path exactly right at 61 ms a chunk against the CPU engine's 6 ms: it stays on the CPU engine,
 which also spares the program's 200 MB). Such a build, or one whose program the runtime refuses on this OS build (the
 Pixel 10's launch firmware), is tried again after an SDK or OS update or 30 days. A take
@@ -636,14 +638,14 @@ asked again.
 ### Telemetry
 
 Always on and anonymous by construction: sums and histograms per UTC day, no audio, no recognised text, no
-device, user, install or advertising identifier. SDK 4.0 has no option that turns it off (Quran Lab's decision of
-11-16); Quran Lab's signed config is the only switch. What the SDK counts per model version, build, context and backend: takes, seconds of
+device, user, install or advertising identifier. SDK 4.0 has no option that turns it off;
+Quran Lab's signed config is the only switch. What the SDK counts per model version, build, context and backend: takes, seconds of
 audio, of speech and of silence, tokens per head, compute seconds, and what the accelerator pipeline did. Two calls
 let the app add its own counts, for its statistics at sdk.quranlab.ai (nothing is sent if the app never calls
 them):
 
 ```kotlin
-session.reportRecited(surah = 1, ayahFrom = 2, ayahTo = 2)          // the fallback: what the learner recited
+session.reportRecited(surah = 1, ayahFrom = 2, ayahTo = 2)          // what the learner recited, when the app knows
 client.analytics.reportChecks("vowel_sub", checked = 31, flagged = 1)   // what the app's own judge checked and flagged
 // SDK 4.0: the app's own judgement of the take, counted as the app's (the SDK never judges a recitation)
 session.reportRecited(surah = 2, ayahFrom = 255, ayahTo = 257,
@@ -651,17 +653,19 @@ session.reportRecited(surah = 2, ayahFrom = 255, ayahTo = 257,
     perAyah = mapOf(255 to RecitedOutcome.correct()))
 ```
 
-The SDK counts which ayahs each finished take recited by itself, into the day's totals per surah: no ayah number,
-order or text leaves the device, and nothing is counted while Quran Lab's signed config has analytics off. Where it could not tell, it uses what the
-app reported with `reportRecited` for that take; a take is never counted twice. The count is the Core's (its detector
-and its journal of the take's units, so a take cut short by a kill is counted at the next start, on the day it was
-recited).
+The SDK finds which ayahs each finished take recited by itself and counts them into the day's totals, per surah and
+per ayah (how many takes held each ayah, for your app and that day): no audio, text, order or time of a take leaves the
+device, and nothing is counted while Quran Lab's signed config has analytics off. A take the app reports with
+`reportRecited` is counted from that report, and the SDK does not search it; a take is never counted twice. The count
+is the Core's (its detector and its journal of the take's units, so a take cut short by a kill is counted at the next
+start, on the day it was recited).
 
 The SDK keeps anonymous daily totals for your statistics at sdk.quranlab.ai: sessions and takes, seconds of audio and
-of recitation, the ayat recited per surah and per juz, the hour of the day in the learner's own time, how long takes
-and sessions are, how many installs were active and came back, and how the model ran on the device. It works out
-which ayat a take recited by itself; `reportRecited` is used only where it could not tell. Nothing is kept per
-learner: no audio, no text, no ayah numbers, no identifier, no location beyond the country the request came from. It
+of recitation, the ayat recited per surah and per juz, how often each ayah was recited, the hour of the day in the
+learner's own time, how long takes and sessions are, how many installs were active and came back, and how the model
+ran on the device. It works out which ayat a take recited by itself, unless the app reported the take with
+`reportRecited`. Nothing is kept per learner: no audio, no text, no user or device identifier, no location beyond the
+country the request came from. It
 is always on: no app option turns it off. From 4.0.2 the same daily totals also count, per Quran Lab download server,
 how the model downloads went (files, bytes, requests, failures, time to the first answer, speed), to keep model
 downloads fast; they are not in your statistics.
@@ -803,8 +807,8 @@ SDK 4.0's own tests: `Protected40VectorsTest` (the contract's sdk_4.0.0 vectors:
 rule, the attest body of every Key Attestation case, Play's requestHash, the certificates, the signed refusals, and
 the test kit's lease byte for byte the contract's), `CoreLeaseTest` (attest, lease, install and refusals through the
 real Core: no plaintext on disk, the RSA wrap, a signed stop, the clock, a refused proof going back to the last good
-data piece), `Analytics40Test`, `TelemetryEvents4Test` (the SDK's bodies through qlab-api's own events validator,
-with `QLAB_API_DIR` naming its worktree and node on PATH), `AskShownTest`, `TopKTest`. The model's conformance (the 35
+data piece), `Analytics40Test`, `TelemetryEvents4Test` (the SDK's bodies through the server's own events validator,
+with `QLAB_API_DIR` naming a local copy of the API's source and node on PATH), `AskShownTest`, `TopKTest`. The model's conformance (the 35
 clips bit-exact) is the Core's own gate, run on its builds.
 
 Most tests need no engine: manifests, signatures, versions and builds, downloads against a local Range / ETag

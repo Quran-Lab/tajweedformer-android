@@ -24,7 +24,7 @@ import javax.crypto.spec.SecretKeySpec
 /**
  * The server's side of the protected model for the tests, from the
  * contract's TEST keys only (vectors40/: the test signer, the test core root's K_core of release 4.0.0-c1, the test
- * model root's build key of manifest_40.json). No server trusts any of them. It makes what qlab-api makes: binary
+ * model root's build key of manifest_40.json). No server trusts any of them. It makes what Quran Lab's server makes: binary
  * leases (18.4.6, ECDH and RSA-OAEP wraps), install certificates (18.4.3) and signed refusals (18.4.10); and it reads
  * the vector files. Shared by the JVM tests and the device tests (src/sharedTest), so it uses only what Android 8 has
  * (Ed25519 signing is written out here: the platform's arrives with API 33).

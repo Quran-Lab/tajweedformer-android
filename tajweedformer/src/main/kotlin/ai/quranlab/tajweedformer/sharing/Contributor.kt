@@ -109,7 +109,7 @@ internal object ContributorKeys {
 
     private const val CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
-    /** 16 bytes as 26 Crockford base32 characters (the last two bits zero), in groups of 4: qlab-api's `recoveryCode`. */
+    /** 16 bytes as 26 Crockford base32 characters (the last two bits zero), in groups of 4, as the server writes a recovery code. */
     @JvmStatic
     fun recoveryCode(bytes16: ByteArray): String {
         require(bytes16.size == 16)
@@ -129,7 +129,7 @@ internal object ContributorKeys {
         return sb.chunked(4).joinToString("-")
     }
 
-    /** What a person typed, normalised as qlab-api does, or null. */
+    /** What a person typed, normalised as the server does, or null. */
     @JvmStatic
     fun normaliseRecoveryCode(code: String): String? {
         if (code.length > 64) return null
@@ -142,7 +142,7 @@ internal object ContributorKeys {
     fun recoveryHash(normalised: String): String =
         MessageDigest.getInstance("SHA-256").digest(normalised.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
-    /** The exact bytes the device signs to delete (UTF-8, LF, a final LF): qlab-api's `deletionMessage`. */
+    /** The exact bytes the device signs to delete (UTF-8, LF, a final LF), as the server rebuilds them to check the signature. */
     @JvmStatic
     fun deletionMessage(app: String, contributor: String, nonce: String, timestamp: Long, action: String = "delete-all"): String =
         "quranlab-contribution-delete 1\napp $app\ncontributor $contributor\nnonce $nonce\ntimestamp $timestamp\naction $action\n"

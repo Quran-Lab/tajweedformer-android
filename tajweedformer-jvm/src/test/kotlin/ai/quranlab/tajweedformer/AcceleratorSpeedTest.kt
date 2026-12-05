@@ -26,10 +26,9 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * SDK 4.0's promotion of the accelerator after its golden test (Quran Lab's decision, with the Apple
- * SDK's names, f1c15e1): the measure stage keeps a build that is slower than the CPU engine on the device off the
- * accelerator (`slower_than_cpu`, the program released, both medians in the telemetry), promotes one that is as fast
- * or faster, takes `flags.accel_min_speedup` with its floor of 1.0; the verdict is transient (another SDK version or OS
+ * SDK 4.0's promotion of the accelerator after its golden test (with the Apple SDK's names): the measure stage keeps a
+ * build that is slower than the CPU engine on the device off the accelerator (`slower_than_cpu`, the program released,
+ * both medians in the telemetry), promotes one that is as fast or faster, takes `flags.accel_min_speedup` with its floor of 1.0; the verdict is transient (another SDK version or OS
  * build tries again at once, else after 30 days); and a prepare the runtime refuses or does not answer (the Pixel 10's
  * launch firmware: its dispatch times out) leaves the CPU engine at once, held until an SDK or OS update.
  *
@@ -111,7 +110,7 @@ class AcceleratorSpeedTest : OpenChecked() {
 
     private fun key(rec: Recognizer) = "${folder.manifest.build}:npu:tensor_g5:${rec.context}"
 
-    /** a device lab's Pixel 10: 61 ms a chunk on the NPU, 6 ms on the CPU engine. */
+    /** A Pixel 10: 61 ms a chunk on the NPU, 6 ms on the CPU engine. */
     private val pixel10Npu = List(30) { 61.0 + (it % 3) }
     private val pixel10Cpu = List(30) { 6.0 + (it % 3) * 0.1 }
 

@@ -24,8 +24,8 @@ import java.io.File
 import java.nio.file.Files
 
 /**
- * Stage B (11-18, a device lab: re-signed APKs and bootloader-unlocked Pixels were refused as
- * `lease_integrity_failed:verdict`, which named no check): a `403 lease_integrity_failed` names the check that failed,
+ * Re-signed APKs and bootloader-unlocked phones used to be refused as `lease_integrity_failed:verdict`, which named
+ * no check. Now a `403 lease_integrity_failed` names the check that failed,
  * from the server's `why` and `check` (PROTECTED_MODEL.md 18.4.10; 18.4.8's checks software, boot, origin, purpose,
  * package, digest, and `recorded`; Play Integrity's failures; `downgrade`; `core`). The app gets the same code as before
  * (`server_rejected`, no new code), whose message says the check in words and with the server's tokens; the error

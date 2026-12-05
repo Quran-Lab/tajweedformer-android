@@ -26,8 +26,14 @@ internal interface RawStream {
     /** The end of the take: the chunks the flush completes. */
     fun finish(): List<HeadValues>
 
-    /** After a call that gave chunks: the take's recited journal fed from this stream (the CPU engine's streams only). */
+    /** After a call that gave chunks: the take's recited journal fed from this stream (the take's greedy units so far,
+     *  qlc_recited_feed_stream). The CPU stream up to a live swap; from the swap the accelerator's, on its own thread,
+     *  when its replay was the whole take. */
     fun fed() {}
+
+    /** [units] appended to the take's recited journal (qlc_recited_feed): after a swap whose replay was not the whole
+     *  take, the accelerator's units of the chunks after the CPU stream's. */
+    fun feedUnits(units: IntArray) {}
 
     fun close()
 }
@@ -327,7 +333,7 @@ internal class LiveRunner(
         keep(samples, offset, length)
         taken += length
         val cs = cpu!!.push(samples, offset, length)
-        if (cs.isNotEmpty()) cpu!!.fed()
+        if (cs.isNotEmpty()) cpuFed(cs)
         // the accelerator first (30.3, 30.4): this piece after the replay, and its chunks so far to the decide. A replay
         // that starts at one of this call's CPU chunks holds this piece already
         npu?.let { n ->
@@ -351,7 +357,7 @@ internal class LiveRunner(
         if (!swapped) {
             observe(now)
             val cs = cpu!!.finish()
-            cpu!!.fed()
+            cpuFed(cs)
             npu?.let { drainAccelerator(now) }
             cpuChunks(cs, now)
         }
@@ -481,6 +487,18 @@ internal class LiveRunner(
         }
     }
 
+    /** The take chunk of the CPU stream's last chunk the journal was fed with, and its last frame's greedy id. */
+    private var cpuFedThrough = -1
+    private var cpuFedLastId = -1
+
+    /** Before the swap: the CPU stream feeds the journal after a call ([cs]: its chunks, which [cpuChunks] numbers next). */
+    private fun cpuFed(cs: List<HeadValues>) {
+        cpu!!.fed()
+        if (cs.isEmpty()) return
+        cpuFedThrough = cpuNext + cs.size - 1
+        cpuFedLastId = greedyIds(cs.last()).lastOrNull() ?: cpuFedLastId
+    }
+
     /** 30.5: the greedy ids of the chunk's last frames of `log_probs` (the lowest id on ties). */
     private fun tail(h: HeadValues): IntArray {
         val lp = h[HeadId.LOG_PROBS] ?: return IntArray(0)
@@ -544,7 +562,7 @@ internal class LiveRunner(
             fedReady = false
             return
         }
-        val n = Npu(p.firstChunk)
+        val n = Npu(p.firstChunk, p.exact)
         npu = n
         log("live: replay from 16 kHz sample ${p.fromSample} (${p.samples} samples, take chunk ${p.firstChunk}, exact ${p.exact})")
         n.replay(x)
@@ -621,6 +639,16 @@ internal class LiveRunner(
      *  journal keeps the chunks it saw. */
     private fun closeCpu() {
         swapped = true
+        // SDK 4.1.0: from the swap the accelerator's stream feeds the take's recited
+        // journal, on the accelerator's thread. 4.0.5 fed the CPU stream only, and the take's units after a live swap never
+        // reached the journal (no ayah search of them, no ayah_counts). The accelerator's stream
+        // holds the whole take only after an exact replay; then its transcript replaces the journal's. After a replay of the
+        // ring's last 30 s, its transcript would drop the take's start: the CPU stream's units stay, and the accelerator's
+        // units of the chunks after the CPU's last fed one are appended
+        val n = npu
+        if (n != null) {
+            if (plan?.exact == true) n.feedFromNow() else n.appendFrom(cpuFedThrough, cpuFedLastId)
+        }
         cpu?.close()
         cpu = null
         cpuHeads.clear()
@@ -776,7 +804,7 @@ internal class LiveRunner(
      * The accelerator's stream of one attempt and the thread that makes every call of it. Work is queued in order (the
      * replay, then each piece of the take); its chunks and a failure go to [results], read on the engine thread.
      */
-    private inner class Npu(first: Int) {
+    private inner class Npu(first: Int, private val exact: Boolean) {
         private val exec: ExecutorService = Executors.newSingleThreadExecutor { r ->
             Thread(r, "tajweedformer-npu").apply { isDaemon = true }
         }
@@ -834,6 +862,8 @@ internal class LiveRunner(
                     fault(cause, "chunk $next: $d")
                     return
                 }
+                // a replay that is not the whole take: each chunk's greedy ids, for the journal's append after a swap
+                if (!exact) frameIds[next] = greedyIds(h)
                 results.add(AccChunk(next++, h))
             }
         }
@@ -849,14 +879,87 @@ internal class LiveRunner(
             }
         }
 
-        fun piece(x: FloatArray): Future<*> = submit { emit(stream!!.push(x, 0, x.size)) }
+        /** The take's recited journal is fed from this stream from now on (the swap), on this stream's thread: its
+         *  transcript after an exact replay ([FEED_STREAM]), else its units after the CPU's appended ([FEED_APPEND]). */
+        @Volatile private var feeding = FEED_NONE
 
-        fun finish(): Future<*> = submit { emit(stream!!.finish()) }
+        /** NPU thread: the greedy ids of the chunks emitted and not appended yet (a replay that is not exact), the take
+         *  chunk the journal has units of, and the greedy id its units end on (CTC repeats collapse across chunks). */
+        private val frameIds = java.util.TreeMap<Int, IntArray>()
+        private var appendedThrough = -1
+        private var lastId = -1
+
+        /** A feed and [release] exclude each other, so no feed of this stream lands after the
+         *  attempt ended (a deadline's failover feeds the CPU stream next, a later take is another take). */
+        private val feedLock = java.util.concurrent.locks.ReentrantLock()
+
+        // an explicit lock, not a monitor: no inlined lambda runs under a monitor (Android's verifier rule on monitors)
+        private fun feed(block: () -> Unit) {
+            feedLock.lock()
+            try {
+                if (!cancelled) block()
+            } finally {
+                feedLock.unlock()
+            }
+        }
+
+        fun feedFromNow(): Future<*> = submit {
+            feeding = FEED_STREAM
+            frameIds.clear()
+            feed { stream?.fed() }
+        }
+
+        /** From the swap after a replay that is not exact: the units of the chunks after [after] (the CPU stream's last
+         *  fed chunk, whose units end on greedy id [last]) appended, now and after each call. */
+        fun appendFrom(after: Int, last: Int): Future<*> = submit {
+            feeding = FEED_APPEND
+            appendedThrough = after
+            lastId = last
+            appendNew()
+        }
+
+        private fun appendNew() {
+            val units = ArrayList<Int>()
+            for ((k, ids) in frameIds) {
+                if (k <= appendedThrough) continue
+                for (id in ids) {
+                    if (id != lastId && id != ai.quranlab.tajweedformer.ModelFolder.BLANK) units.add(id)
+                    lastId = id
+                }
+                appendedThrough = k
+            }
+            frameIds.clear()
+            if (units.isNotEmpty()) feed { stream?.feedUnits(units.toIntArray()) }
+        }
+
+        private fun fedAfter(gave: Boolean, end: Boolean) {
+            when (feeding) {
+                FEED_STREAM -> if (gave || end) feed { stream?.fed() }
+                FEED_APPEND -> appendNew()
+            }
+        }
+
+        fun piece(x: FloatArray): Future<*> = submit {
+            val cs = stream!!.push(x, 0, x.size)
+            emit(cs)
+            fedAfter(cs.isNotEmpty(), end = false)
+        }
+
+        fun finish(): Future<*> = submit {
+            val cs = stream!!.finish()
+            emit(cs)
+            fedAfter(cs.isNotEmpty(), end = true)
+        }
 
         /** The stream destroyed on its thread and the thread ended; with [wait], waited for (a call that does not come
          *  back is waited for at most [RELEASE_WAIT_MS]: the engine is not closed under it, see CoreTajweedEngine). */
         fun release(wait: Boolean) {
-            cancelled = true
+            feedLock.lock()
+            try {
+                cancelled = true
+            } finally {
+                feedLock.unlock()
+            }
             try {
                 exec.submit {
                     try { stream?.close() } catch (_: Throwable) {}
@@ -871,6 +974,21 @@ internal class LiveRunner(
     }
 
     companion object {
+        private const val FEED_NONE = 0
+        private const val FEED_STREAM = 1
+        private const val FEED_APPEND = 2
+
+        /** Every frame's greedy id of `log_probs` (the lowest id on ties); empty when the chunk has no `log_probs`. */
+        fun greedyIds(h: HeadValues): IntArray {
+            val lp = h[HeadId.LOG_PROBS] ?: return IntArray(0)
+            val w = HeadId.LOG_PROBS.width
+            return IntArray(h.n40) { f ->
+                var best = 0
+                for (x in 1 until w) if (lp[f * w + x] > lp[f * w + best]) best = x
+                best
+            }
+        }
+
         /** After a swap, how long a call waits for the accelerator: this, plus [PER_CHUNK_MS] per queued piece. */
         const val WAIT_MS = 2_000L
         const val PER_CHUNK_MS = 500L

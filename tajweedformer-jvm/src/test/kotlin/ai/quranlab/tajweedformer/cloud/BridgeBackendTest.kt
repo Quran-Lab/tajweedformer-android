@@ -18,7 +18,7 @@ import java.nio.file.Files
 
 /**
  * The backend names of what [CloudBridge] hands the cloud, through to the body `POST /v1/events` gets ([StubQlab]
- * checks it as qlab-api src/events2.js does). A cohort's backend is `cpu` or `npu:<soc>`, a promotion's `npu:<soc>`.
+ * checks it as the server does). A cohort's backend is `cpu` or `npu:<soc>`, a promotion's `npu:<soc>`.
  * SDK 2.0.0 to 3.1.5 named an NPU fallback and the NPU's self-test outside a take `npu`, and a promotion of a key
  * whose SoC is unknown `npu:-`: the server refused the whole report (400, `bad_request:events`), takes included. In 4.0
  * the Core's promotions are named `npu`, which the schema takes.
@@ -102,9 +102,9 @@ class BridgeBackendTest : OpenChecked() {
     }
 
     /**
-     * release-3.1.6 858fe78's third part, in 4.0's own form: 3.x sent a promotion of a key with no SoC as `npu:-`, which
+     * Part of SDK 3.1.6's fix, in 4.0's own form: 3.x sent a promotion of a key with no SoC as `npu:-`, which
      * the server refused with the whole report. 4.0's promotions come from the Core's path and are named `npu`, which
-     * the schema takes (qlab-api src/accel.js ACCELERATOR): a promotion, a slower verdict with its medians, a denial by
+     * the server's schema takes: a promotion, a slower verdict with its medians, a denial by
      * the signed config and a failover go out in one body that is accepted.
      */
     @Suppress("UNCHECKED_CAST")

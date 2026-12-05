@@ -153,7 +153,25 @@ internal object AndroidPlatform {
             downloads = if (debug && !DebugHooks.backgroundDownloads) null else ModelDownloads(app),
             // SDK 4.0.5: battery saver, the battery, the thermal status
             liveConditions = { liveConditions(app) },
+            // SDK 4.1.0: an update trial's death for memory is `oom_kill`
+            exitReason = { exitReason(app) },
         ).also { if (debug) DebugHooks.watchDownloads() }
+    }
+
+    /**
+     * Contract 44.4 "Failed" item 1 on Android: why the app's last process ended, from ApplicationExitInfo (API 30+):
+     * `oom_kill` when the system ended it for memory (REASON_LOW_MEMORY), else null (counted as a crash). Before API 30
+     * the platform says nothing: null.
+     */
+    internal fun exitReason(app: Context): String? {
+        if (Build.VERSION.SDK_INT < 30) return null
+        return try {
+            val am = app.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return null
+            val last = am.getHistoricalProcessExitReasons(null, 0, 1).firstOrNull() ?: return null
+            if (last.reason == android.app.ApplicationExitInfo.REASON_LOW_MEMORY) "oom_kill" else null
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /**

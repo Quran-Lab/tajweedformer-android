@@ -108,7 +108,7 @@ class ErrorReportStagesTest : OpenChecked() {
     }
 
     /**
-     * release-3.1.6 54235d8, in 4.0 since e66c7b1, shown here from the failure itself: a 401 `invalid_token` that names
+     * SDK 3.1.6's fix, kept in 4.0, shown here from the failure itself: a 401 `invalid_token` that names
      * no stop reason is the token's own answer (24.3; model_gate.json: no error of its own). The token is renewed once
      * and the request repeated once; when the repeat fails too it is reason `http` with status 401 and error_code
      * `invalid_token`, and the call is `download_failed`, never a refusal of the key. One that names a stop reason is.

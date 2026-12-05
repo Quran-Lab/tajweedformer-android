@@ -33,8 +33,8 @@ import java.security.spec.X509EncodedKeySpec
 
 /**
  * The lease client and the install through the REAL Core (a host build of the test release 4.0.0-c1, which pins the
- * contract's test signer: scripts/build_host_core.sh), against a fake API that answers as qlab-api's protected-model
- * branch does, with the test kit's certificates, leases and signed stops. Skips when the host pair is not built.
+ * contract's test signer: scripts/build_host_core.sh), against a fake API that answers as Quran Lab's API does for
+ * protected models, with the test kit's certificates, leases and signed stops. Skips when the host pair is not built.
  *
  * What it proves: the attest and lease bodies have exactly the closed schema's fields (and no `core.piece` while it is
  * 0); a lease made for the software install key (ECDH, and RSA-OAEP for wrap 2) is accepted by the Core through the
@@ -155,11 +155,13 @@ class CoreLeaseTest : ai.quranlab.tajweedformer.OpenChecked() {
         val l = client(File(dir, "core"), api)
         val pb = protectedBuild(dir, b, l)
         val c = pb.core()
-        // the attest's body: the closed schema of POST /v1/attest with install keys (qlab-api ATTEST4), android
+        // the attest's body: the closed schema of POST /v1/attest with install keys (as the server checks it), android
         val attest = api.seen.first { it.first == "/v1/attest" }.second!!
         assertEquals(setOf("platform", "bundle_id", "challenge", "install_key", "install_sign_key", "install_sig", "install_hw"), attest.keys)
         assertEquals(0.0, attest["install_hw"])
-        // the lease request: exactly 18.4.4's fields; `core` as the Core wrote it, `piece` included (R9: 0 without one). SDK
+        // the lease request: exactly 18.4.4's fields; `core` as the Core wrote it, `piece` included (R9: 0 without one), and
+        // from the 4.1.0-c4 Core (spec fix 17) its clock record (18.4.7.4: 36 bytes, 48 base64url characters) under proof
+        // version 3, sent as it is. SDK
         // 4.0.5 (ATTEST_40 40.3): the desktop's keys have no hardware chain and there is no Play here, so the `att none`
         // certificate goes with `unattested: unsupported`
         val req = api.seen.first { it.first == "/v1/model-key" }.second!!
@@ -167,8 +169,9 @@ class CoreLeaseTest : ai.quranlab.tajweedformer.OpenChecked() {
             "build", "key_id", "core", "unattested"), req.keys)
         assertEquals("unsupported", req["unattested"])
         val core = req["core"] as Map<String, Any?>
-        assertEquals(setOf("release", "target", "proof", "signals", "piece"), core.keys)
+        assertEquals(setOf("release", "target", "proof", "signals", "piece", "clock"), core.keys)
         assertEquals(0.0, core["piece"])
+        assertEquals(36, unb64u(core["clock"] as String).size)
         assertEquals(ProtectedKit.RELEASE, core["release"])
         assertEquals(22, (core["proof"] as String).length)
         assertEquals(b.manifest.encryption!!.keyId, req["key_id"])
@@ -210,7 +213,7 @@ class CoreLeaseTest : ai.quranlab.tajweedformer.OpenChecked() {
             fail("a build without a layout opened")
         } catch (e: TajweedError) {
             assertTrue(e.code, e.code in setOf("model_invalid", "engine_failed"))
-            // Gate C (SDK 4.0.1, contract 24.3): a status answered engine_failed names itself, and the Core's failure is
+            // SDK 4.0.1: a status answered engine_failed names itself, and the Core's failure is
             // the error's cause; another status is its own error, tagged where the Client opens the model
             val x = e.cause as? ai.quranlab.tajweedformer.core.CoreException
             if (e.code == "engine_failed") {
@@ -467,5 +470,96 @@ class CoreLeaseTest : ai.quranlab.tajweedformer.OpenChecked() {
             assertEquals("download_failed", e.code)
         }
         assertFalse(l.core()!!.tick().hasLease)
+    }
+
+    /**
+     * SDK 4.1.0 (seen on iPhones, and Android the same way): an open the Core refuses because the lease it holds is
+     * another key id's (QLC_E_LEASE, `QLC_D_LEASE_KEY_ID`) asks the opened build's own lease again and opens once more.
+     * Any other refusal, a second one, or a lease that cannot be used here is the open's failure as before.
+     */
+    @Test
+    fun anOpenRefusedForAnotherKeyIdsLeaseLeasesItsOwnBuildAndOpensOnce() {
+        val keyId = ai.quranlab.tajweedformer.core.CoreException(Core.E_LEASE, Core.D_LEASE_KEY_ID, "qlc_model_open")
+        assertEquals("qlc_model_open: lease refused (lease_key_id)", keyId.message)
+        var opens = 0
+        var renews = 0
+        assertEquals("open", ProtectedBuild.withOwnLease({ if (opens++ == 0) throw keyId else "open" }) { renews++; true })
+        assertEquals(listOf(2, 1), listOf(opens, renews))
+        // another refusal of the lease (one past its time): no lease asked here (the open's own path renews it)
+        opens = 0; renews = 0
+        val expired = ai.quranlab.tajweedformer.core.CoreException(Core.E_LEASE, Core.D_LEASE_EXPIRED, "qlc_model_open")
+        try { ProtectedBuild.withOwnLease({ opens++; throw expired }) { renews++; true }; fail() } catch (x: ai.quranlab.tajweedformer.core.CoreException) {
+            assertEquals(Core.D_LEASE_EXPIRED, x.detail)
+        }
+        assertEquals(listOf(1, 0), listOf(opens, renews))
+        // refused again after its own lease: the failure, once (never a loop)
+        opens = 0; renews = 0
+        try { ProtectedBuild.withOwnLease({ opens++; throw keyId }) { renews++; true }; fail() } catch (x: ai.quranlab.tajweedformer.core.CoreException) {
+            assertEquals(Core.D_LEASE_KEY_ID, x.detail)
+        }
+        assertEquals(listOf(2, 1), listOf(opens, renews))
+        // a lease that went into another Core: the first refusal stands
+        opens = 0; renews = 0
+        try { ProtectedBuild.withOwnLease({ opens++; throw keyId }) { renews++; false }; fail() } catch (x: ai.quranlab.tajweedformer.core.CoreException) {
+            assertEquals(Core.D_LEASE_KEY_ID, x.detail)
+        }
+        assertEquals(listOf(1, 1), listOf(opens, renews))
+    }
+
+    /** SDK 4.1.0: [LeaseClient.renew] asks the build's lease whatever the record says ([LeaseClient.ensure] asks nothing
+     *  while the record names the build and the Core's lease is valid), and the Core holds the new one. */
+    @Test
+    fun aRenewAsksTheBuildsOwnLeaseWhateverTheRecordSays() {
+        val dir = temp()
+        val b = build(dir)
+        val api = Api().also { it.bytes = b.bytes }
+        val l = client(File(dir, "core"), api)
+        val pb = protectedBuild(dir, b, l)
+        pb.core()
+        pb.core()
+        assertEquals("ensure: one lease while the record names the build", 1, api.seen.count { it.first == "/v1/model-key" })
+        val c = l.renew(pb.target, pb::roots)
+        assertEquals(2, api.seen.count { it.first == "/v1/model-key" })
+        assertTrue(c.tick().valid)
+        assertEquals(b.manifest.build, l.record!!.build)
+        assertTrue("the good lease's time is kept (the floor of refreshDue)", l.record!!.okAtMs > 0)
+    }
+
+    /**
+     * SDK 4.1.0 (install while open = not now): the wait of an install for the models open in the Core to end
+     * ([LeaseClient.awaitNoModels]): any client's model, opening or open; it ends when the last one ends, when its time
+     * runs out, or when the caller says stop (a cancelled call, a closed Client).
+     */
+    @Test
+    fun anInstallWaitsForTheModelsOpenInTheCore() {
+        val dir = temp()
+        val b = build(dir)
+        val api = Api().also { it.bytes = b.bytes }
+        val l = client(File(dir, "core"), api)
+        val c = protectedBuild(dir, b, l).core()
+        assertTrue("none open", l.awaitNoModels(c, 10) { false })
+        assertTrue(l.modelBegins(c))
+        assertFalse("one open, the wait runs out", l.awaitNoModels(c, 300) { false })
+        assertFalse("stopped", l.awaitNoModels(c, 10_000) { true })
+        Thread { Thread.sleep(300); l.modelEnded(c) }.start()
+        val t0 = System.nanoTime()
+        assertTrue("its model ended", l.awaitNoModels(c, 10_000) { false })
+        assertTrue((System.nanoTime() - t0) / 1_000_000 < 5_000)
+    }
+
+    /**
+     * The Core checks a lease's key id, then its model and version, then its build
+     * (quranlab-core lease.c), so another build's lease refuses an open with `QLC_D_LEASE_BUILD`, `KEY_ID` or `MODEL`
+     * (5, 6, 7) alike: each asks the build's own lease again, once.
+     */
+    @Test
+    fun everyOtherBuildsLeaseRefusalLeasesItsOwnBuildOnce() {
+        for (d in listOf(5, 6, 7)) {
+            val x = ai.quranlab.tajweedformer.core.CoreException(Core.E_LEASE, d, "qlc_model_open")
+            var opens = 0
+            var renews = 0
+            assertEquals("detail $d", "open", ProtectedBuild.withOwnLease({ if (opens++ == 0) throw x else "open" }) { renews++; true })
+            assertEquals("detail $d", listOf(2, 1), listOf(opens, renews))
+        }
     }
 }

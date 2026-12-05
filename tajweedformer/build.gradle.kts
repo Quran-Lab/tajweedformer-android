@@ -228,8 +228,8 @@ dependencies {
     // downloads and attested sharing; without it, or where Play services are missing, the token is unattested
     implementation("com.google.android.play:integrity:1.4.0")
     // R2: the Quran Lab Core opens LiteRT's libLiteRt.so itself, when the app has it, and hands it the accelerator
-    // program from its own memory (the SDK's Kotlin calls nothing of LiteRT). LiteRT is NOT a dependency of the AAR
-    // (Stage B, 11-18): at 4.0's launch no NPU program is served, and LiteRT 2.2.0's litert and litert-api share one
+    // program from its own memory (the SDK's Kotlin calls nothing of LiteRT). LiteRT is NOT a dependency of the AAR:
+    // at 4.0's launch no NPU program is served, and LiteRT 2.2.0's litert and litert-api share one
     // namespace, which the Android Gradle plugin 9 refuses unless the app sets android.uniquePackageNames=false. An app
     // that wants the NPU adds com.google.ai.edge.litert:litert 2.2.0 or later itself; without it the SDK fetches no NPU
     // program (DispatchLibrary.runtimeMissing) and runs the CPU engine. The device tests are such an app: their APK

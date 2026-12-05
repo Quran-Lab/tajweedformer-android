@@ -1,5 +1,53 @@
 # Changelog
 
+## 4.1.0
+
+An update never stops a working install, and the whole reference data. No change is needed in an app; the reference
+data's new calls are additions.
+
+- **An update never stops a working install.** A new build of the model downloads beside the one in use while the app
+  goes on reciting on it, with no lease asked for the download. It becomes the build in use only after a trial at a
+  later `model()`: its lease, its install, its open and one warm chunk, with no request on the learner's path. Only two
+  things fail a new build: the Core refusing the files this trial installed, or the process ending twice in its trial.
+  One `update_failed` issue is sent then (`trial:<stage>:<code>`, for example `trial:open:file:15`) and the build is
+  not tried again until the config names another. Everything else (no network, a refused or unavailable lease, memory,
+  storage, a take, a kill) is "not now": the build in use stays, and the new one is tried again later, held six hours
+  when its lease had been taken. The build in use's lease goes back into the Core with no network after the new
+  build's, so its next open is never refused for another build's lease, as it could be in 4.0.5.
+- **A take or an open comes first.** A take that starts while the new build is being prepared ends that work between
+  two files, and starts once the build in use's lease is back; it waits off the caller's thread. An open during that
+  work ends it the same way; `close()`, and a new client that replaces the background work's, end it without waiting.
+  The work starts only while the build in use's lease runs an hour more, or when that build cannot be leased any more
+  (its lease ended and the server refuses it, as for a build no longer served): then the new build is prepared and
+  tried at once with no model open, and becomes the build in use when its trial passes; a `model()` that meets such a
+  build does this itself within 10 seconds, else in the background. A `model()` during a trial ends it while it is
+  still installing. The switch happens at a `model()` only while the new build's lease is usable on the phone;
+  otherwise the build in use opens, with no request for the new build.
+- **An install while a model is open waits.** A file the Core cannot install while a model reads the same file is
+  installed once the model closes; 4.0.5 failed the call with `engine_failed`.
+- **The lease.** `model()` asks for the lease of the build it opens. No lease is asked within 30 minutes of a good one
+  for the same build, and a lease the Core calls due at once waits its normal schedule, so a phone whose Core clock
+  runs ahead no longer asks again every minute. With the Core 4.1.0-c4, every lease answer's signed server time goes to
+  the Core before the lease, so a Core whose clock ran ahead takes a fresh lease again, and the phone no longer asks
+  for leases in a loop. A Core that does not take the time is handed none, and the time never becomes an app's error.
+- **The whole reference data.** `model.reference.words(surah, ayah)` gives each word's units, what the reference
+  expects at each unit (shadda, qalqalah, ghunna, tafkheem), its madd entries with the counts allowed and accepted, and
+  every legal form at waqf and wasl; `crossAyah(surah, ayah)` the forms read across the ayah's boundaries; `names()`
+  the khilaf names. They come from Quran Lab's public reference pack, which `fetch()` downloads once per install and
+  keeps beside the model folders (`removeModels()` leaves it). A failure is `reference_missing`, its
+  `errorCause.errorCode` `pack_download` or `pack_mismatch` (a full disk is `pack_download` with `errorCause.reason`
+  `storage`, an answer of the wrong length `pack_download` with `http`). `fetch()` ends with its coroutine's
+  cancellation, and a client closed during it ends it with `cancelled`. `units()` is unchanged where the build's own
+  reference file is on the phone; where it is not, `units()` reads the pack. While a new build is pending and the
+  config names its pack, the build in use keeps its own stored pack: it is `isDownloaded`, its `fetch()` asks for
+  nothing, and the new pack's fetch keeps it.
+- **Analytics.** The day's report counts the takes per ayah (`ayah_counts`), and a take searches its ayah once, at its
+  end. A take moved to the accelerator while it runs is searched whole; 4.0.5 left out its units after the move.
+- **Fixes.** A crash at start on some phones, when a connection to Quran Lab began before the client had finished
+  setting up. Two downloads of one build at once (the app's and the background work's) no longer write the same record
+  together, and a download owed in the background is no longer forgotten when the desktop JVM on Windows rewrites its
+  record.
+
 ## 4.0.5
 
 For learners on slow mobile networks. No change is needed in an app.

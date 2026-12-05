@@ -162,7 +162,7 @@ internal class QuranLabCloud(val options: CloudOptions, val env: CloudEnvironmen
         api.meter = telemetry
         // 28.11 items 2 and 3: a model file's 429, or 503 with Retry-After, holds its path on its host, across restarts
         endpoints.holds = holds
-        // SDK 4.0 (owner, 11-16): anonymous analytics are always on; the signed config's flags.analytics is the only switch
+        // SDK 4.0: anonymous analytics are always on; the signed config's flags.analytics is the only switch
         telemetry.enabled = config.current?.flags?.analytics != false
         telemetry.metric = { g -> currentConfig?.flags?.metric(g) != false }
         // 24.5: the signed config's flags.issues false turns error reports off (4.0 has no app option for them)

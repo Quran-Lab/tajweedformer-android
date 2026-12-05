@@ -79,6 +79,8 @@ class NoWait40VectorsTest : ai.quranlab.tajweedformer.OpenChecked() {
         val cpu16 = kit.manifest.files.filter { it.context == "*" && it.role in setOf("tokens", "calibration", "weights", "frontend") }.map { it.path } +
             kit.contextFiles("c16_l64")
         try {
+            // SDK 4.1.0: an update downloads before its lease from the folder the server names for it (`/models`, 18.4.1 item 4)
+            if (c["call"] == "update") kit.modelsPath = true
             // what is on the device, made on an unmetered network before the case (the lease of the install with it)
             if (onDevice["lease_accel"] == true) kit.leaseFlags = 8
             if (onDevice["c16_l64"] == "complete") client().prefetch()
@@ -104,9 +106,18 @@ class NoWait40VectorsTest : ai.quranlab.tajweedformer.OpenChecked() {
                     "session" -> client().model().let { m ->
                         try { m.session(TajweedSessionOptions(context = "c24_l256")).cancel() } finally { m.close() }
                     }
-                    "update" -> client().model().also { m ->
-                        assertEquals(name, newer, m.build)
-                        m.close()
+                    "update" -> client().let { cl ->
+                        // SDK 4.1.0 (an update never bricks an install): the build on the device opens at once and the newer
+                        // one downloads beside it on this network and is prepared in the background (its lease kept); the
+                        // next open is its trial, and it opens from then on
+                        cl.model().also { m -> assertEquals(name, kit.served.build, m.build); m.close() }
+                        val update = File(File(kit.storage, "models"), "update.json")
+                        val until = System.currentTimeMillis() + 60_000
+                        while (ai.quranlab.tajweedformer.UpdateRecord.read(update)?.prepared != true && System.currentTimeMillis() < until) Thread.sleep(50)
+                        cl.model().also { m ->
+                            assertEquals(name, newer, m.build)
+                            m.close()
+                        }
                     }
                     "accelerator" -> client(soc = "tensor_g4").model().also { m ->
                         val until = System.currentTimeMillis() + 20_000

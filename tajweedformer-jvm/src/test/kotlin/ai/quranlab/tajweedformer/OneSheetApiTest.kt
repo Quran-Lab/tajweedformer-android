@@ -10,7 +10,7 @@ import org.junit.Test
 import java.io.File
 
 /**
- * SDK 4.0, contract section 26 (Quran Lab, 2026-11-19): one sharing sheet for every app. The `audience` option of 3.x
+ * SDK 4.0, contract section 26: one sharing sheet for every app. The `audience` option of 3.x
  * is removed, not deprecated and not a no-op, as the analytics option was (22.2), and there is no guardian variant: no
  * public member, parameter, enum or constant named `audience`, `Audience`, `children`, `guardian` or
  * `guardianConfirmed` (26.4), in the code of any module, in docs/api.md or in NAMES.md; the deck's four

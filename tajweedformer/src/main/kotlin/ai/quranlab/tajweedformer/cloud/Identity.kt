@@ -17,7 +17,7 @@ internal data class AppIdentity(
      *  `appBuild`), or null when unknown. */
     val build: String? = null,
 ) {
-    /** qlab-api's app id, `android:<applicationId>` (the deletion message names it). */
+    /** The server's app id, `android:<applicationId>` (the deletion message names it). */
     val appId: String get() = "$platform:$bundleId"
 
     /** 27.1: `app_version` of a config request: [version] as register sends it, or null when unknown (register's `"0"`). */

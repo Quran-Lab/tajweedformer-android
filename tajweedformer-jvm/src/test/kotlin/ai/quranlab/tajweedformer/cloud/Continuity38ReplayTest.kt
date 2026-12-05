@@ -264,6 +264,10 @@ class Continuity38ReplayTest : ai.quranlab.tajweedformer.OpenChecked() {
             "lease_asked_beside" -> {
                 cutFirst(k20)
                 assertTrue(File(File(kit.storage, "core"), "lease.json").delete())
+                // SDK 4.1.0: the kept leases too, else the build's kept lease opens it with no request
+                File(File(kit.storage, "core"), "kept").deleteRecursively()
+                // and what this process kept of them in memory (the relaunch is a new process)
+                ai.quranlab.tajweedformer.core.UpdateWindows.newProcessForTests()
                 val asks = kit.stub.seen("/v1/model-key").size
                 client(autoLaunch = true)
                 waitOwedGone()

@@ -54,8 +54,8 @@ public fun TajweedClient(key: String, storage: File, options: TajweedClientOptio
 
 /**
  * The boot's id for the Core's clock: Linux's boot_id, else the boot's start to the minute (SHA-256 of either). The
- * second is a guess a wall clock change moves without a reboot, and Core c3 adds the whole uptime at each change (the
- * fault of 11-25): it is kept across launches in the storage folder while the boot clock goes on (SDK 4.0.5, spec fix
+ * second is a guess a wall clock change moves without a reboot, and Core c3 adds the whole uptime at each change: it
+ * is kept across launches in the storage folder while the boot clock goes on (SDK 4.0.5, spec fix
  * 17, [StickyBootId]). A Core of spec fix 17 reads no boot id.
  */
 internal fun bootId(storage: File, nowMs: Long = System.nanoTime() / 1_000_000, kernel: File = File("/proc/sys/kernel/random/boot_id")): ByteArray {

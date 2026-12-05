@@ -10,8 +10,8 @@ import java.io.File
 import java.nio.file.Files
 
 /**
- * Stage B (a device lab, Pixel 10, 11-18): the 35 conformance clips as back-to-back takes through `model.listen(clip)`,
- * each one's chunks read to the end and then `finish()`, failed at the second take with `session_open`. A clip take
+ * The 35 conformance clips as back-to-back takes through `model.listen(clip)`, each one's chunks read to the end and
+ * then `finish()`, used to fail at the second take with `session_open` (seen on a Pixel 10). A clip take
  * ends by itself at the end of its audio, on its own coroutine, which completed the take's result before it let go of
  * the Model, so `finish()` could return while the take still held it. `finish()` now returns only once the Model is
  * free: the next take started right after it always starts.

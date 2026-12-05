@@ -24,18 +24,20 @@ import java.util.Collections
 import java.util.concurrent.Executors
 
 /**
- * A local stand-in for qlab-api and the upload storage on 127.0.0.1 (never a production host), following qlab-api's
- * closed schemas (an unknown field is 400 `invalid_body` naming it), its config signing (Ed25519 over
+ * A local stand-in for Quran Lab's API and the upload storage on 127.0.0.1 (never a production host), following the
+ * server's closed schemas (an unknown field is 400 `invalid_body` naming it), its config signing (Ed25519 over
  * the exact body, key id, ETag), its tokens, presigned segment URLs, the device-key deletion and the
  * telemetry v2 schema. Records every request; any request with an `Origin` header is refused as an
  * `apps` key's would be.
  */
-/** The 4.0 fields of a telemetry body (SPEC 17.1, 17.8, 17.9) and the app-reported ones among them (qlab-api
- *  sdk4-server's EVENTS4 and REPORTABLE4; TelemetryEvents4Test runs its own validator on the SDK's bodies). */
+/** The 4.0 fields of a telemetry body (SPEC 17.1, 17.8, 17.9) and the app-reported ones among them (as the server's
+ *  SDK 4 schema has them; TelemetryEvents4Test runs the server's own validator on the SDK's bodies). */
 internal val FIELDS_40 = setOf("app_ayahs", "app_surah_ayahs", "juz_ayahs", "hour_speech_s", "take_s", "session_s", "learner", "learner_gap",
     "streak", "repeat_ayahs", "recited_takes", "lease", "judged", "judged_surah_ayahs", "correct_surah_ayahs", "judged_tenure", "trend",
-    // 34.6 (SDK 4.0.2), 37 (SDK 4.0.5): qlab-api takes them in any SDK 4 body
-    "hosts", "api", "ready")
+    // 34.6 (SDK 4.0.2), 37 (SDK 4.0.5): the server takes them in any SDK 4 body
+    "hosts", "api", "ready",
+    // ANALYTICS_40 22.7.4 (SDK 4.1.0): the server takes them in any SDK 4 body
+    "ayah_counts", "ayah_counts_dropped")
 internal val REPORTABLE_40 = listOf("app_ayahs", "app_surah_ayahs", "words", "rule_checks", "rule_flags", "judged", "judged_surah_ayahs",
     "correct_surah_ayahs", "judged_tenure", "trend")
 
@@ -255,7 +257,7 @@ internal class StubQlab : AutoCloseable {
 
     /** An error report: the top level of section 7 with
      *  `error` and without `message`, `frames`, `detail`; the closed `error` object, with 4.0.1's `host_role` (`api`,
-     *  `models`, `web_frame`) and `fallback` (a bool) of section 28.7, which qlab-api takes before 4.0.1 ships. */
+     *  `models`, `web_frame`) and `fallback` (a bool) of section 28.7, which the server takes. */
     private fun errorReport(s: Seen): Reply {
         closed(s, setOf("day", "platform", "sdk_version", "app_version", "os_version", "device_class", "backend", "revision", "kind", "code", "error"))?.let { return it }
         val e = s.json?.get("error") as? Map<*, *> ?: return Reply.json(400, mapOf("error" to "invalid_body", "message" to "error: required"))
@@ -264,7 +266,7 @@ internal class StubQlab : AutoCloseable {
         e.keys.firstOrNull { it !in allowed }?.let { return Reply.json(400, mapOf("error" to "invalid_body", "message" to "error.$it: unknown field")) }
         if (e.containsKey("host_role") && e["host_role"] !in ErrorRules.HOST_ROLES) return Reply.json(400, mapOf("error" to "invalid_body", "message" to "error.host_role"))
         if (e.containsKey("fallback") && e["fallback"] !is Boolean) return Reply.json(400, mapOf("error" to "invalid_body", "message" to "error.fallback"))
-        // SDK 4.0.5 (ATTEST_40 40.7 item 1, qlab-api errorReports.js): `chain`, 1 to 8 closed hops
+        // SDK 4.0.5 (ATTEST_40 40.7 item 1, as the server checks it): `chain`, 1 to 8 closed hops
         chainProblem(e["chain"], e.containsKey("chain"))?.let { return Reply.json(400, mapOf("error" to "invalid_body", "message" to it)) }
         if (e["stage"] !in ErrorRules.STAGES || (e["reason"] as? String)?.let { ErrorRules.TOKEN.matches(it) } != true) {
             return Reply.json(400, mapOf("error" to "invalid_body", "message" to "error.stage or error.reason"))
@@ -386,12 +388,14 @@ internal class StubQlab : AutoCloseable {
     /** The `report_id`s recorded (a repeat is answered 202 duplicate and writes nothing). */
     val reports: MutableSet<String> = Collections.synchronizedSet(LinkedHashSet())
 
-    /** Telemetry v2's closed schema (qlab-api src/events2.js), with the 2.0.1 fields. */
+    /** Telemetry v2's closed schema (as the server checks it), with the 2.0.1 fields. */
     @Suppress("UNCHECKED_CAST")
     private fun events(s: Seen): Reply {
-        // QLAB_BODY_DUMP (a folder): every body sent here is kept, so qlab-api's own schema can be run on them
+        // QLAB_BODY_DUMP (a folder): every body sent here is kept, so the server's own schema can be run on them
         System.getenv("QLAB_BODY_DUMP")?.let { d -> File(d).apply { mkdirs() }.resolve("events-${System.nanoTime()}.json").writeBytes(s.body) }
-        if (s.body.size > 32 * 1024) return Reply.error(413, "too_large")
+        // 22.7.3 item 3: an SDK 4 body up to 65,536 bytes, 32,768 for an earlier SDK's
+        val cap = if (ai.quranlab.tajweedformer.ModelManifest.versionAtLeast(s.json?.get("sdk_version") as? String ?: "0", "4.0.0")) 64 * 1024 else 32 * 1024
+        if (s.body.size > cap) return Reply.error(413, "too_large")
         val o = s.json ?: return Reply.error(400, "invalid_json")
         fun bad(why: String) = Reply.json(400, mapOf("error" to "invalid_body", "message" to why))
         val top = setOf("v", "day", "product", "platform", "sdk_version", "app_version", "device", "cohorts", "coverage", "downloads",
@@ -406,6 +410,7 @@ internal class StubQlab : AutoCloseable {
         if (reported.any { it !in six } || reported.toSet().size != reported.size) return bad("reported: unknown or repeated name")
         for (k in six) if (o.containsKey(k) != (k in reported)) return bad("reported: $k")
         if (v40 && o.containsKey("coverage")) return bad("coverage: not from 4.0")
+        ayahCountsProblem(o)?.let { return bad(it) }
         val rid = o["report_id"] as? String
         if (o.containsKey("report_id") && (rid == null || !Regex("^[0-9a-f]{32}$").matches(rid))) return bad("report_id")
         for (k in listOf("launches", "ayahs", "words", "share_asked", "share_yes", "share_no")) {
@@ -444,7 +449,7 @@ internal class StubQlab : AutoCloseable {
         // a download names its model version, a promotion its accelerator (src/events2.js REVISION, src/accel.js ACCELERATOR)
         val revision = Regex("^[A-Za-z0-9][A-Za-z0-9._+@-]{0,63}$")
         (o["downloads"] as? List<Map<String, Any?>>)?.forEachIndexed { i, d -> if (!revision.matches(d["revision"] as? String ?: "")) return bad("downloads[$i].revision") }
-        // 38.8 (qlab-api 7f02471): resumed_kb, resume_ms, continued, handed, restarted
+        // 38.8: resumed_kb, resume_ms, continued, handed, restarted
         val v405 = ai.quranlab.tajweedformer.ModelManifest.versionAtLeast(o["sdk_version"] as? String ?: "0", "4.0.5")
         (o["downloads"] as? List<Map<String, Any?>>)?.forEachIndexed { i, d ->
             if (!v405) ContinuityRules.FIELDS.firstOrNull { d.containsKey(it) }?.let { return bad("downloads[$i].$it: from SDK 4.0.5") }
@@ -492,7 +497,7 @@ internal class StubQlab : AutoCloseable {
         val audio = o["audio"] as Map<String, Any?>
         audio.keys.firstOrNull { it !in setOf("codec", "container", "sample_rate", "channels", "input_sample_rate", "input_route", "bits_per_sample") }
             ?.let { return Reply.json(400, mapOf("error" to "invalid_body", "message" to "json.audio.$it")) }
-        // SHARING_40.md 19.5 as qlab-api checks it
+        // SHARING_40.md 19.5 as the server checks it
         (o["device_model"] as? String)?.let { if (!Regex("^[A-Za-z0-9][A-Za-z0-9 _.,+()/-]{0,63}$").matches(it)) return Reply.error(400, "invalid_body") }
         if (o.containsKey("device_model") && o["device_model"] !is String) return Reply.error(400, "invalid_body")
         val rate = (audio["sample_rate"] as? Double)?.toInt()
@@ -552,8 +557,8 @@ internal class StubQlab : AutoCloseable {
      * `POST /v1/uploads/{id}/takes` (SDK 2.0.3) as the server checks it: the token and `x-qlab-contributor`, the upload
      * known under that contributor (404 `not_found` otherwise), 410 for a deleted upload, a closed body
      * `{"takes":[{"start_ms","gap_ms"}]}` of 2 to 256 entries, the first `{0, 0}`, `start_ms` whole and strictly
-     * increasing and no further than the received audio plus 1000 ms, `gap_ms` 0 to 60000 in hundreds (qlab-api
-     * 462b997; 10000 before). The list
+     * increasing and no further than the received audio plus 1000 ms, `gap_ms` 0 to 60000 in hundreds (10000
+     * before). The list
      * replaces any earlier one; 204.
      */
     @Suppress("UNCHECKED_CAST")
@@ -628,6 +633,39 @@ internal class StubQlab : AutoCloseable {
     companion object {
         /** The Play Integrity project number of the stub's signed config (`flags.play_integrity_project_number`). */
         const val PROJECT_NUMBER = "123456789012"
+
+        /**
+         * ANALYTICS_40 22.7.4 item 1 (the contract's `per_ayah40.py problem()`): the server's answer to a body's
+         * `ayah_counts` and `ayah_counts_dropped`: null when it takes them, else its 400 text, the first fault in the
+         * order the server checks (the schema's shape, then the Hafs table and the pairing).
+         */
+        @Suppress("UNCHECKED_CAST")
+        fun ayahCountsProblem(b: Map<String, Any?>): String? {
+            val c = b["ayah_counts"]
+            if (c != null) {
+                if (c !is Map<*, *>) return "body.ayah_counts: expected object"
+                if (c.size > 2_000) return "body.ayah_counts: at most 2000 keys"
+                for ((k, v) in c) {
+                    if (!Regex("^[1-9][0-9]{0,2}:[1-9][0-9]{0,2}$").matches(k as String)) return "body.ayah_counts.$k: invalid key"
+                    val n = v as? Number
+                    if (n == null || n.toDouble() != Math.floor(n.toDouble())) return "body.ayah_counts.$k: expected integer"
+                    if (n.toDouble() < 1 || n.toDouble() > 10_000_000) return "body.ayah_counts.$k: out of range"
+                }
+            }
+            val dr = b["ayah_counts_dropped"]
+            if (dr != null) {
+                val n = dr as? Number
+                if (n == null || n.toDouble() != Math.floor(n.toDouble())) return "body.ayah_counts_dropped: expected integer"
+                if (n.toDouble() < 1 || n.toDouble() > 6_236) return "body.ayah_counts_dropped: out of range"
+            }
+            for (k in (c as? Map<String, Any?>)?.keys ?: emptySet()) {
+                val s = k.substringBefore(':').toInt()
+                val a = k.substringAfter(':').toInt()
+                if (s > 114 || a > ai.quranlab.tajweedformer.Quran.AYAHS[s - 1]) return "body.ayah_counts.$k: no such ayah (Hafs numbering)"
+            }
+            if (dr != null && c == null) return "body.ayah_counts_dropped: only with body.ayah_counts"
+            return null
+        }
     }
 
     // ---- a configured client against this stub ----

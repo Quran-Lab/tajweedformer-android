@@ -1,0 +1,460 @@
+{
+ "about": "REFERENCE_FULL.md section 43: the records of words() and crossAyah() as every SDK gives them (43.4), in the canonical JSON of 43.5. Made by tools/reference_full.py --write from expected/expected_tj3.jsonl.gz; each record was made from its row and read back from the converted table, and the two are the same bytes.",
+ "format": "quranlab.tajweed-reference/1",
+ "pack": {
+  "riwaya": "hafs",
+  "sha256": "4e17b776b3b88b4d6d45f39ebf49654aa9593501ce7053b18152e57f1271cdc6",
+  "size": 5489848,
+  "gz_sha256": "bfb40e817aaece513b2700a14ab26943b135288948eec7677e11ca9baa82cf53",
+  "gz_size": 1001765,
+  "tokens_sha256": "66fe6eb81b15506270f9e3c6efb0724cda757cd54326f26ca4bcd6be4f3b2aa4",
+  "source_sha256": "ea5159cb511b0e85ede3868e0ab6328f75169a5b7beac58734331531158c4daf",
+  "path": "/reference/hafs/4e17b776b3b88b4d6d45f39ebf49654aa9593501ce7053b18152e57f1271cdc6/expected_tj3.zfx.gz"
+ },
+ "counts": {
+  "surahs": 114,
+  "ayahs": 6236,
+  "units": 542325,
+  "madd": 67489,
+  "words": 77481
+ },
+ "names": [
+  "istifham_tasheel",
+  "taamanna_ikhtilas",
+  "aataani_hadhf",
+  "daaf_damm",
+  "musaytirun_seen",
+  "salasila_ithbat",
+  "nakhluqkum_naqis"
+ ],
+ "all_ayahs": {
+  "what": "the canonical record of every ayah of the pack, in reading order, each followed by one LF",
+  "bytes": 88062356,
+  "sha256": "432491c7bee17e324bb3658039dd4eb1ea20bec89ad914f45d215c7c32ea0046",
+  "fnv1a64": "4bf2fb62dc6db005"
+ },
+ "values": [
+  "crossAyah.next empty",
+  "crossAyah.next forms",
+  "crossAyah.previous empty",
+  "crossAyah.previous forms",
+  "flag geminate=false",
+  "flag geminate=true",
+  "flag ghunna=0",
+  "flag ghunna=1",
+  "flag ghunna=2",
+  "flag ghunna=3",
+  "flag ghunna=4",
+  "flag qalqalah=0",
+  "flag qalqalah=1",
+  "flag qalqalah=2",
+  "flag qalqalahSite=false",
+  "flag qalqalahSite=true",
+  "flag tafkheem=0",
+  "flag tafkheem=1",
+  "flag tafkheem=2",
+  "form ibtida/waqf/rawm cross=False wajh=None",
+  "form ibtida/waqf/rawm cross=False wajh=daaf_damm",
+  "form ibtida/waqf/rawm cross=False wajh=istifham_tasheel",
+  "form ibtida/waqf/sukun cross=False wajh=None",
+  "form ibtida/waqf/sukun cross=False wajh=aataani_hadhf",
+  "form ibtida/waqf/sukun cross=False wajh=daaf_damm",
+  "form ibtida/waqf/sukun cross=False wajh=istifham_tasheel",
+  "form ibtida/waqf/sukun cross=False wajh=musaytirun_seen",
+  "form ibtida/waqf/sukun cross=False wajh=nakhluqkum_naqis",
+  "form ibtida/waqf/sukun cross=False wajh=salasila_ithbat",
+  "form ibtida/waqf/sukun cross=False wajh=taamanna_ikhtilas",
+  "form ibtida/wasl/plain cross=False wajh=None",
+  "form ibtida/wasl/plain cross=False wajh=daaf_damm",
+  "form ibtida/wasl/plain cross=False wajh=istifham_tasheel",
+  "form ibtida/wasl/plain cross=False wajh=nakhluqkum_naqis",
+  "form ibtida/wasl/plain cross=False wajh=taamanna_ikhtilas",
+  "form ibtida/wasl/plain cross=True wajh=None",
+  "form wasl/waqf/rawm cross=False wajh=None",
+  "form wasl/waqf/rawm cross=False wajh=daaf_damm",
+  "form wasl/waqf/rawm cross=False wajh=istifham_tasheel",
+  "form wasl/waqf/sukun cross=False wajh=None",
+  "form wasl/waqf/sukun cross=False wajh=aataani_hadhf",
+  "form wasl/waqf/sukun cross=False wajh=daaf_damm",
+  "form wasl/waqf/sukun cross=False wajh=istifham_tasheel",
+  "form wasl/waqf/sukun cross=False wajh=musaytirun_seen",
+  "form wasl/waqf/sukun cross=False wajh=nakhluqkum_naqis",
+  "form wasl/waqf/sukun cross=False wajh=salasila_ithbat",
+  "form wasl/waqf/sukun cross=False wajh=taamanna_ikhtilas",
+  "form wasl/waqf/sukun cross=True wajh=None",
+  "form wasl/wasl/plain cross=False wajh=None",
+  "form wasl/wasl/plain cross=False wajh=daaf_damm",
+  "form wasl/wasl/plain cross=False wajh=istifham_tasheel",
+  "form wasl/wasl/plain cross=False wajh=nakhluqkum_naqis",
+  "form wasl/wasl/plain cross=False wajh=taamanna_ikhtilas",
+  "form wasl/wasl/plain cross=True wajh=None",
+  "madd consonant_length fixed allowed=[2] accepted=[1, 2, 3] canonical=2 maddLetter=False",
+  "madd consonant_length free allowed=[2, 4, 6] accepted=[2, 3, 4, 5, 6] canonical=2 maddLetter=False",
+  "madd consonant_length free allowed=[4, 6] accepted=[2, 4, 6] canonical=6 maddLetter=False",
+  "madd fixed2 fixed allowed=[2] accepted=[2] canonical=2 maddLetter=True",
+  "madd free free allowed=[2, 4, 6] accepted=[2, 3, 4, 5, 6] canonical=4 maddLetter=True",
+  "madd free free allowed=[4, 5] accepted=[2, 3, 4, 5, 6] canonical=4 maddLetter=True",
+  "madd lazim fixed allowed=[2] accepted=[2] canonical=2 maddLetter=True",
+  "madd lazim fixed allowed=[6] accepted=[6] canonical=6 maddLetter=True",
+  "madd muttasil free allowed=[4, 5, 6] accepted=[4, 5, 6] canonical=4 maddLetter=True",
+  "madd muttasil free allowed=[4, 5] accepted=[4, 5, 6] canonical=4 maddLetter=True",
+  "stoppableAfter=False",
+  "stoppableAfter=True",
+  "words=1",
+  "words=many"
+ ],
+ "vectors": [
+  {
+   "surah": 1,
+   "ayah": 1,
+   "file": "1_1.json",
+   "sha256": "d8d1d97f00b6de68ff038718507b1cc5ed235b0523d0c11b1f5a4f883a768d99",
+   "why": "the first ayah of the Quran: no previous side; rawm and sukun forms"
+  },
+  {
+   "surah": 1,
+   "ayah": 2,
+   "file": "1_2.json",
+   "sha256": "11b6d4efc53dfbfbadb88aad2400d8429536494dec11e34f0667aa8db9897fe0",
+   "why": "a middle ayah: both cross-ayah sides"
+  },
+  {
+   "surah": 1,
+   "ayah": 7,
+   "file": "1_7.json",
+   "sha256": "50af31401f8406dad1b2f95cdda69c04160b98a7c9046ee21a1ec77eba333462",
+   "why": "the last ayah of a surah: no next side; a muttasil and a lazim madd"
+  },
+  {
+   "surah": 2,
+   "ayah": 1,
+   "file": "2_1.json",
+   "sha256": "13b9ea61c22ee4aa0b1188f06629b8eabdf07f10af013b534a31387b716be3df",
+   "why": "muqatta'at: three letter names, one written word, no stop between them"
+  },
+  {
+   "surah": 2,
+   "ayah": 2,
+   "file": "2_2.json",
+   "sha256": "d5022113e340fbf789c3b9b7762bff6f8bad39f6d8f77756b6dacc615cee1b99",
+   "why": "the first ayah after a muqatta'at ayah"
+  },
+  {
+   "surah": 2,
+   "ayah": 5,
+   "file": "2_5.json",
+   "sha256": "c8fb54c927d0c5dc053a1ed27cdb38a7ca7c54d3f01ca696c9c5ebf1e964e4c2",
+   "why": "idgham across words without ghunna (min rabbihim): the noon is not read, the raa is geminate"
+  },
+  {
+   "surah": 2,
+   "ayah": 8,
+   "file": "2_8.json",
+   "sha256": "e43b15aee71d36218c78c337c266aa65880db80f697e197032ce0752859ed127",
+   "why": "idgham across words with ghunna (man yaqoolu)"
+  },
+  {
+   "surah": 2,
+   "ayah": 282,
+   "file": "2_282.json",
+   "sha256": "5ed9aacc9999242302e60a2aa26d54a97c1d96409dfdbcd87cd5ab87b98e6517",
+   "why": "the longest ayah (929 units, 128 words)"
+  },
+  {
+   "surah": 2,
+   "ayah": 286,
+   "file": "2_286.json",
+   "sha256": "19950c499c92804de6909edcfffe3fb913c724daa74e55dd7704338d0d01015f",
+   "why": "the last ayah of a long surah"
+  },
+  {
+   "surah": 3,
+   "ayah": 5,
+   "file": "3_5.json",
+   "sha256": "859eb9e871d15d15c05cd256327fe2f754885f5e6f94d82186dcb2dbf1d61deb",
+   "why": "covers madd muttasil free allowed=[4, 5, 6] accepted=[4, 5, 6] canonical=4 maddLetter=True"
+  },
+  {
+   "surah": 6,
+   "ayah": 143,
+   "file": "6_143.json",
+   "sha256": "2c56ce84a7ba948379936031e74e6a0c8a9c1b56e43642126f67106586a79433",
+   "why": "khilaf wajh istifham_tasheel"
+  },
+  {
+   "surah": 6,
+   "ayah": 144,
+   "file": "6_144.json",
+   "sha256": "ee05a407ab175cc80191ba680b3d3bda814d1a783a3b3cd64587bbef798ba69f",
+   "why": "the most forms on one word (12)"
+  },
+  {
+   "surah": 7,
+   "ayah": 1,
+   "file": "7_1.json",
+   "sha256": "bab0cf87f1a1b7755bf8b1e2620cada607e192a3d104de9c9191e21401350f81",
+   "why": "muqatta'at of four letter names (Alif Lam Mim Sad)"
+  },
+  {
+   "surah": 9,
+   "ayah": 1,
+   "file": "9_1.json",
+   "sha256": "1c57a914fc73b9c542acca98d8b1577963988b973a4e8dd2e6d38ae659aecf93",
+   "why": "the first ayah of the one surah read without the basmala"
+  },
+  {
+   "surah": 12,
+   "ayah": 11,
+   "file": "12_11.json",
+   "sha256": "0c497721e46f02bf29236529b4b383e3b08d38bab96e93bfbed62e039f19012e",
+   "why": "khilaf wajh taamanna_ikhtilas"
+  },
+  {
+   "surah": 18,
+   "ayah": 1,
+   "file": "18_1.json",
+   "sha256": "b517719f96357af85b2f181695d286be14f7b410e64edb015eaaae0013223b8a",
+   "why": "sakt site ('iwajaa'): the forms the table gives there"
+  },
+  {
+   "surah": 19,
+   "ayah": 1,
+   "file": "19_1.json",
+   "sha256": "c42c9d13cb7b91cee3fb7ed5b64e0076cf15fd5c57194034a7380adddce8dc72",
+   "why": "muqatta'at of five letter names"
+  },
+  {
+   "surah": 20,
+   "ayah": 1,
+   "file": "20_1.json",
+   "sha256": "2a168b54ea166b33642a187de2f95c302fc236cb7629c9e69adc5632c968c324",
+   "why": "muqatta'at of two letter names (Ta Ha), an ayah of its own"
+  },
+  {
+   "surah": 26,
+   "ayah": 1,
+   "file": "26_1.json",
+   "sha256": "88a74be98f49cd23fcdcb176ee89a669b1dc6cc4e83e82b59c66d9d616a37365",
+   "why": "muqatta'at (Ta Sin Mim): the noon of Sin merged into the Mim after it"
+  },
+  {
+   "surah": 27,
+   "ayah": 36,
+   "file": "27_36.json",
+   "sha256": "4c6ea385958640139b7c7addb5669b7977c62c4c9da98671414a43575790751d",
+   "why": "khilaf wajh aataani_hadhf"
+  },
+  {
+   "surah": 30,
+   "ayah": 54,
+   "file": "30_54.json",
+   "sha256": "6d588db436c09775449222015ab2cfa058d5d1ea620169a335b0a2a331b9232e",
+   "why": "khilaf wajh daaf_damm"
+  },
+  {
+   "surah": 36,
+   "ayah": 1,
+   "file": "36_1.json",
+   "sha256": "e733e4c684c2cf239ae2b0118a77905e345c50fadbe2a9bfc3476b73dcf0d85c",
+   "why": "muqatta'at (Ya Sin), an ayah of its own"
+  },
+  {
+   "surah": 36,
+   "ayah": 52,
+   "file": "36_52.json",
+   "sha256": "440c6ec56480ccf66c027d53ed96318d71a699b10e44924c75b1791db9cdea60",
+   "why": "sakt site ('marqadinaa')"
+  },
+  {
+   "surah": 38,
+   "ayah": 1,
+   "file": "38_1.json",
+   "sha256": "9f4b289c96b99b368384243f24c49a11bb5bfcc05f58c2afebd05ec5cef31918",
+   "why": "a muqatta'at of one letter name inside a longer ayah"
+  },
+  {
+   "surah": 42,
+   "ayah": 1,
+   "file": "42_1.json",
+   "sha256": "495e751c77d763db4161c0aa880d4abcf2db707c88079ffdd3e8ae9a7da95fd7",
+   "why": "muqatta'at (Ha Mim), an ayah of its own"
+  },
+  {
+   "surah": 42,
+   "ayah": 2,
+   "file": "42_2.json",
+   "sha256": "0c83ee8f6aa4b3963c616fb7dc266538335bbf3be49c61086d1c4d61703102e3",
+   "why": "muqatta'at in the second ayah of a surah ('Ain Sin Qaf)"
+  },
+  {
+   "surah": 50,
+   "ayah": 1,
+   "file": "50_1.json",
+   "sha256": "3638924ac05f327020c361ce8e396f2062163739839c3efb46127c1850ea919b",
+   "why": "a muqatta'at of one letter name (Qaf) inside a longer ayah"
+  },
+  {
+   "surah": 52,
+   "ayah": 1,
+   "file": "52_1.json",
+   "sha256": "4bb1019fcea12cbf40500f0e363824e62a46e8cd5e7cb69ecad7773a2e83cd65",
+   "why": "an ayah of one word, first of its surah: only the next side"
+  },
+  {
+   "surah": 52,
+   "ayah": 37,
+   "file": "52_37.json",
+   "sha256": "7afdbe9a52034ed4f8cad5dd9d47242e96101df80d6e0950f0cf98bbfcf33c62",
+   "why": "khilaf wajh musaytirun_seen"
+  },
+  {
+   "surah": 55,
+   "ayah": 1,
+   "file": "55_1.json",
+   "sha256": "4f29ba088b66d02922bcc8e98003bb5225ddafd07fb2b623f1570b479050cbf2",
+   "why": "an ayah of one word, first of its surah"
+  },
+  {
+   "surah": 55,
+   "ayah": 17,
+   "file": "55_17.json",
+   "sha256": "29d1617f66d45006694c112a48303c6588567f66303d4b9de8a0b2122d1dd431",
+   "why": "covers madd consonant_length free allowed=[2, 4, 6] accepted=[2, 3, 4, 5, 6] canonical=2 maddLetter=False"
+  },
+  {
+   "surah": 55,
+   "ayah": 64,
+   "file": "55_64.json",
+   "sha256": "fc2f9dc77508f11fad1e8a0cb26f423659b7a7be4e7786bd122a7a623eb67fc6",
+   "why": "an ayah of one word inside its surah: both sides on one word, told apart by where each is in wasl"
+  },
+  {
+   "surah": 68,
+   "ayah": 1,
+   "file": "68_1.json",
+   "sha256": "d6ce01ea93a304b98813cebfd9955a8975ef916dbdb55593819dfcc9a3cb3655",
+   "why": "a muqatta'at of one letter name (Nun) read on into the next word"
+  },
+  {
+   "surah": 69,
+   "ayah": 28,
+   "file": "69_28.json",
+   "sha256": "8280337889d805ea0032ae3fe1640100f6c29f1d975a720dcb0c9633a978e19d",
+   "why": "the optional sakt of 'maaliyah' at the end of an ayah"
+  },
+  {
+   "surah": 75,
+   "ayah": 27,
+   "file": "75_27.json",
+   "sha256": "259f287d8a5a13bb1a85b5f15888a49efa6137e6e8aad54d8b503ba98e3c53c0",
+   "why": "sakt site ('man raaq')"
+  },
+  {
+   "surah": 76,
+   "ayah": 4,
+   "file": "76_4.json",
+   "sha256": "13014fd361b3a1f93bc5f96a3dc7e78c89325f41c41780220e445bd588df3f3a",
+   "why": "khilaf wajh salasila_ithbat"
+  },
+  {
+   "surah": 77,
+   "ayah": 20,
+   "file": "77_20.json",
+   "sha256": "35725f8a94a4451280207aa52cfe5865572ad757e72b57ddf2b2fcb4895b273f",
+   "why": "khilaf wajh nakhluqkum_naqis"
+  },
+  {
+   "surah": 83,
+   "ayah": 14,
+   "file": "83_14.json",
+   "sha256": "6e9579ef3e77bbfd33907a9aeec5d576607cba83d7a02e485c02009888dd6d2c",
+   "why": "sakt site ('bal raan')"
+  },
+  {
+   "surah": 108,
+   "ayah": 3,
+   "file": "108_3.json",
+   "sha256": "cfbae027bc316ae672cc35e026e3be89040a39dc7e17c6ca6f3a8aa82c6d7c55",
+   "why": "the last ayah of the shortest surah"
+  },
+  {
+   "surah": 112,
+   "ayah": 1,
+   "file": "112_1.json",
+   "sha256": "7189a1cc353967b84658fb846dadf4486d08c70eb64c206b1112d802cad2678d",
+   "why": "a short surah, first ayah"
+  },
+  {
+   "surah": 114,
+   "ayah": 6,
+   "file": "114_6.json",
+   "sha256": "f1676aab06d5b1badfbbb5f56fa3a23e4dff3aa68f16666ac6a256550fba673b",
+   "why": "the last ayah of the Quran"
+  }
+ ],
+ "table": {
+  "file": "table.zfx",
+  "sha256": "c421c943bb906f0e03e6e690f494b7b085ee8d2fb7597574fe88ebe28680c9ec",
+  "size": 24476,
+  "surahs": {
+   "1": 7,
+   "2": 8,
+   "12": 11,
+   "19": 1,
+   "52": 1,
+   "77": 20,
+   "114": 6
+  },
+  "vector_ayahs": [
+   [
+    1,
+    1
+   ],
+   [
+    1,
+    2
+   ],
+   [
+    1,
+    7
+   ],
+   [
+    2,
+    1
+   ],
+   [
+    2,
+    2
+   ],
+   [
+    2,
+    5
+   ],
+   [
+    2,
+    8
+   ],
+   [
+    12,
+    11
+   ],
+   [
+    19,
+    1
+   ],
+   [
+    52,
+    1
+   ],
+   [
+    77,
+    20
+   ],
+   [
+    114,
+    6
+   ]
+  ],
+  "note": "whole surah prefixes, made by the same writer, source SHA-256 zero"
+ }
+}

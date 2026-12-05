@@ -13,7 +13,8 @@ import java.time.temporal.TemporalAdjusters
  * The SDK 4.0 counters of one UTC day (SPEC 17.1, 17.8, 17.9; scratch/sdk3/brief/SDK_32_CONTRACT_DRAFT.md section D):
  * the measured ayahs' juz, the app's fallback counts, speech by local hour, take and session lengths, the learner's
  * days, repeats, the recited takes by source, the lease's health, and the app's own judgement. Plain counts: no
- * identifier, no ayah number, no time finer than the hour bucket. Kept with the day's other sums ([DayAggregate]).
+ * identifier, no ayah number (the per-ayah counts of ANALYTICS_40 22.7 are [DayAggregate.ayahCounts]), no time finer
+ * than the hour bucket. Kept with the day's other sums ([DayAggregate]).
  */
 internal class Measured40 {
     var appAyahs = 0
@@ -109,7 +110,7 @@ internal class Measured40 {
     /**
      * The fields of 17.8 and 17.9 into the body [b] (each left out when empty, and each group whose switch [on] says
      * off), and the app-reported ones into [reported]: the judgement is the app's (17.9, always listed); the rest is
-     * the SDK's (never listed). Names, keys and bounds as qlab-api's EVENTS4 and sdk4Problem take them.
+     * the SDK's (never listed). Names, keys and bounds as the server's events schema for SDK 4 takes them.
      */
     fun putInto(b: MutableMap<String, Any?>, reported: MutableList<String>, on: (String) -> Boolean = { true }) {
         fun cap(x: Int) = x.coerceIn(0, 10_000_000)

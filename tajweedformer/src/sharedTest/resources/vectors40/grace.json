@@ -1757,7 +1757,7 @@
    ]
   },
   {
-   "name": "a reboot in the grace: the corrected wall clock counts the time the device was off",
+   "name": "a reboot in the grace: the new boot's own time counts, never the time it was off (spec fix 17: the wall clock is not read)",
    "steps": [
     {
      "lease": {
@@ -1765,7 +1765,7 @@
       "exp": 1790604800
      },
      "wall": 1790000000,
-     "boot": 1000,
+     "boot": 777600,
      "boot_id": "b1",
      "accepted": true,
      "anchor": 1790000000
@@ -1777,8 +1777,8 @@
     {
      "check": {
       "wall": 1790608400,
-      "boot": 100,
-      "boot_id": "b2"
+      "boot": 1386000,
+      "boot_id": "b1"
      },
      "now": 1790608400,
      "until": 1790691200,
@@ -1786,28 +1786,38 @@
     },
     {
      "check": {
-      "wall": 1790691100,
-      "boot": 200,
-      "boot_id": "b3"
+      "wall": 1791472400,
+      "boot": 100,
+      "boot_id": "b2"
      },
-     "now": 1790691100,
+     "now": 1790608500,
      "until": 1790691200,
      "state": "grace"
     },
     {
      "check": {
-      "wall": 1790691200,
-      "boot": 300,
+      "wall": 1791472400,
+      "boot": 82799,
+      "boot_id": "b3"
+     },
+     "now": 1790691199,
+     "until": 1790691200,
+     "state": "grace"
+    },
+    {
+     "check": {
+      "wall": 1791472400,
+      "boot": 82800,
       "boot_id": "b4"
      },
-     "now": 1790691400,
+     "now": 1790691200,
      "until": 1790691200,
      "state": "needs_connection"
     }
    ]
   },
   {
-   "name": "a reboot with the clock moved back: at least the new boot's own time has passed",
+   "name": "a reboot with the clock moved back: the new boot's own time counts",
    "steps": [
     {
      "lease": {
@@ -1815,7 +1825,7 @@
       "exp": 1790604800
      },
      "wall": 1790000000,
-     "boot": 1000,
+     "boot": 777600,
      "boot_id": "b1",
      "accepted": true,
      "anchor": 1790000000

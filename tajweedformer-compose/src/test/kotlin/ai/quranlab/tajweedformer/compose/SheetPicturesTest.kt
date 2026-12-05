@@ -10,7 +10,7 @@ import org.junit.Test
  * The consent sheet's pictures, each drawn twice by Android's own renderer: by the Views dialog (`views_*.png`) and by
  * the Compose sheet (`compose_*.png`), at the screen's full resolution. With `-PsheetPictures=<folder>` they are written
  * there for a person to look at against the design's reference screens; without it the test draws them and checks
- * only their size. Pictures are evidence for a review, committed nowhere.
+ * only their size. Pictures are for a person to look at, committed nowhere.
  */
 class SheetPicturesTest : SheetTestBase() {
     private fun draw(name: String, case: Case) {

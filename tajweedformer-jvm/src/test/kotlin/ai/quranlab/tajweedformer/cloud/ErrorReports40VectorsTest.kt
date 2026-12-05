@@ -42,7 +42,7 @@ class ErrorReports40VectorsTest : ai.quranlab.tajweedformer.OpenChecked() {
 
     /** Every `codes` case (f209443: 61, the 12 after the 49 for the token and the lease; 1c971ab: 66, the grace's 3 and
      *  the 2 of 503 lease_unavailable; 564c144: 73, the 3 silent failovers of 28.7 and the 4 Core statuses at the model's
-     *  open of Gate C; 3ca913b: 75, the lease's install_blocked stopped and refused; f9e74b9: 81, invalid_answer on attest
+     *  open (SDK 4.0.1); 3ca913b: 75, the lease's install_blocked stopped and refused; f9e74b9: 81, invalid_answer on attest
      *  and lease, ATTEST_40 40.5; slow-connect-405 f2115e3: 87, connect_timeout of ENDPOINTS_40 28.12). */
     @Test
     fun everyCodeCase() {
@@ -141,7 +141,7 @@ class ErrorReports40VectorsTest : ai.quranlab.tajweedformer.OpenChecked() {
         val cases = list("telemetry")
         assertEquals(14, cases.size)
         for (t in cases) assertEquals("$t", t["failure_reason"], ErrorRules.telemetryReason(t["reason"] as String))
-        // the names are the server's (qlab-api events2.js DOWNLOAD_FAILURES), in its order
+        // the names are the server's, in its order
         assertEquals(listOf("network", "http", "hash_mismatch", "signature", "storage", "other"), DownloadCounts.FAILURE_REASONS)
     }
 
@@ -261,7 +261,7 @@ class ErrorReports40VectorsTest : ai.quranlab.tajweedformer.OpenChecked() {
     }
 
     /**
-     * 24.3, Gate C: each Core status that fails `qlc_model_open` with `engine_failed` (`core_open`),
+     * 24.3, SDK 4.0.1: each Core status that fails `qlc_model_open` with `engine_failed` (`core_open`),
      * through the SDK's own reading of the Core's failure at the open ([CoreException.toOpenError]): the code the app gets,
      * the report's stage, reason and error_code, and the Core's failure kept as the error's cause. 4.0.0 answered all four
      * `engine_failed`, reason `engine`, with no status.

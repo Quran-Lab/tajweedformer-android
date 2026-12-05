@@ -6,7 +6,7 @@ import ai.quranlab.tajweedformer.ManifestVerifier
 import java.io.File
 
 /**
- * qlab-api's signed config (docs/platform-client.md section 3), parsed after its signature checked out.
+ * Quran Lab's signed config (docs/platform-client.md section 3), parsed after its signature checked out.
  * Unknown fields and flags are ignored. SDK 3.0 reads `inference.context` (the portal's Response time) and never the
  * `tajweed` block, which the server keeps sending for 2.x SDKs.
  */

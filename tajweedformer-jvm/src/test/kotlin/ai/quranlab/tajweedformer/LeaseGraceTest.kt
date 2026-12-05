@@ -37,8 +37,8 @@ import java.nio.file.Files
 
 /**
  * The grace when Quran Lab cannot be reached, through the
- * lease client and the REAL Core (the host build of the test release 4.0.0-c1 at quranlab-core f006676, the Core of
- * release 4.0.0-c3), against a fake API on a clock the test moves (the server's time moves with the device's):
+ * lease client and the REAL Core (the host build of the test release 4.0.0-c1 at quranlab-core c8377a2, the source of
+ * release 4.1.0-c4), against a fake API on a clock the test moves (the server's time moves with the device's):
  *
  * - grace.json's 40 outcomes: on a fresh install whose 24-hour lease expired two hours before, the fake gives the case's
  *   answers in order to the requests of their routes (token, attest, challenge, model-key; any other request is
@@ -72,7 +72,7 @@ class LeaseGraceTest : OpenChecked() {
         fun pass(ms: Long) { wallMs += ms; bootMs += ms }
     }
 
-    /** The fake API: the default answers of qlab-api's lease routes on the test's clock, a script of answers by route,
+    /** The fake API: the default answers of the server's lease routes on the test's clock, a script of answers by route,
      *  and the app token as a request of its own route (POST /v1/attest without install keys). */
     @Suppress("UNCHECKED_CAST")
     private inner class Api(val clock: Clock, val bytes: ByteArray) {
@@ -84,6 +84,8 @@ class LeaseGraceTest : OpenChecked() {
         /** The lease's flags: 8 (bit 3, accelerator programs) for the 7-day class (18.4.6). */
         var leaseFlags = 0
         var needToken = false
+        /** Spec fix 17 (18.4.7.4): the lease answers carry the server's signed `time` for the request's clock record. */
+        var timeSigned = false
         var lateMs = 3_000L
         private var lastChallenge = ""
         private var challenges = 0
@@ -215,7 +217,20 @@ class LeaseGraceTest : OpenChecked() {
                 keyId = hex(m.encryption!!.keyId), build = hex(b["build"] as String), installHash = sha256(ik),
                 model = b["model"] as String, version = b["version"] as String), ik)
             return reply(200, linkedMapOf("v" to 1, "lease" to b64u(lease), "iat" to iat, "exp" to exp, "refresh_after" to iat + 43_200,
-                "base" to "https://cdn.quranlab.ai/models/x/y/${b["build"]}/sdk/v4.0/", "install_cert" to b["install_cert"]))
+                "base" to "https://cdn.quranlab.ai/models/x/y/${b["build"]}/sdk/v4.0/", "install_cert" to b["install_cert"])
+                .also { o -> if (timeSigned) signedTime(b)?.let { o["time"] = it } })
+        }
+
+        /**
+         * 18.4.7.4: the server's signed time for the request [b], as the server answers it: base64url of
+         * `quranlab-time 1\n<the clock record's nonce>\n<install hash>\n<unix s>\n`, a dot, base64url of its Ed25519
+         * signature by the key that signs leases. Null when the request carries no `core.clock` (a Core before spec fix 17).
+         */
+        fun signedTime(b: Map<String, Any?>): String? {
+            val clock = (b["core"] as? Map<*, *>)?.get("clock") as? String ?: return null
+            val nonce = b64u(unb64u(clock).copyOfRange(4, 20))
+            val text = "quranlab-time 1\n$nonce\n${hex(sha256(unb64u(b["install_key"] as String)))}\n${now()}\n".toByteArray()
+            return b64u(text) + "." + b64u(ProtectedKit.Ed.sign(ProtectedKit.signerSeed, text))
         }
 
         /** The app token: a request of its own when it must be renewed, as the client's token store makes one. */
@@ -371,7 +386,7 @@ class LeaseGraceTest : OpenChecked() {
         }
     }
 
-    /** 28.7: every host unreachable, the first host's answer a lease the Core refuses (the emulator's E8 run, 11-20): the
+    /** 28.7: every host unreachable, the first host's answer a lease the Core refuses (as on an emulator): the
      *  open in its grace is reported with fallback true, since more than one host was asked, and the first host's 200. */
     @Suppress("UNCHECKED_CAST")
     @Test
@@ -453,7 +468,7 @@ class LeaseGraceTest : OpenChecked() {
         assertTrue(s.open().tick().valid)
     }
 
-    /** Stage B (11-18): a verdict refused at the lease (18.4.10: a failed verdict recorded for the install pair) names
+    /** A verdict refused at the lease (18.4.10: a failed verdict recorded for the install pair) names
      *  its check to the app and in the report's error_code, with the same code and signature as before. */
     @Test
     fun aVerdictRefusedAtTheLeaseNamesItsCheck() {
@@ -567,7 +582,7 @@ class LeaseGraceTest : OpenChecked() {
 
     @Test
     fun aLongLeaseOfTheServersLeaseDaysIsHeldWholeOpensOfflineAndEndsWithItsGrace() {
-        // qlab-api lease_days (owner, 2026-11-19): every install's lease as long as the server makes it, here 10 days for
+        // the server's lease_days: every install's lease as long as the server makes it, here 10 days for
         // an unattested install. Nothing in the SDK shortens it or reads its class from exp - iat.
         val s = install(past = false)
         s.api.leaseDays = 10
@@ -1033,5 +1048,223 @@ class LeaseGraceTest : OpenChecked() {
         assertEquals(emptyList<String>(), unexpected.take(20))
         assertEquals("uncaught", 0, uncaught.get())
         assertEquals("leases lost", 0, lost)
+    }
+
+    /**
+     * The Core's clock 20 h ahead of the server's, as a phone's c3 Core runs after a reboot it saw: the Core's clock is
+     * anchored at the lease's `iat` and moves with the boot clock, which jumps here while the wall clock does not. Then
+     * the floor passes, and the refresh's lease is due at once in the Core's view: held to its schedule (12 h on the
+     * device's clock). [write] false: the record of that lease cannot be written.
+     */
+    private fun aheadAndRenewed(write: Boolean = true): Setup {
+        val s = install(past = false)
+        s.clock.bootMs += 20 * 3_600_000L
+        s.clock.pass(31 * 60_000L)
+        assertTrue(s.l.refreshDue())
+        if (!write) assertTrue(File(s.dir, "core/lease.json.tmp").mkdirs())
+        s.l.refreshIfDue(s.pb.target, s.pb::roots)
+        return s
+    }
+
+    /**
+     * Five hours after that renewal the lease has ended in the Core's view (the Core 20 h ahead), long before its hold
+     * of 12 h: the refresh runs (past the 30-minute floor), where an earlier version waited the whole hold and left the
+     * next open to a lease the Core no longer took. The row's wait after a failure still holds.
+     */
+    @Test
+    fun aLeaseTheCoresClockEndsBeforeItsHoldIsRenewedPastTheFloor() {
+        val s = aheadAndRenewed()
+        assertTrue("held to its schedule", s.l.record!!.nextTryMs - s.clock.wallMs >= 11 * 3_600_000L)
+        assertFalse(s.l.refreshDue())
+        s.clock.pass(5 * 3_600_000L)
+        assertFalse("ended in the Core's view", s.l.core()!!.tick().valid)
+        assertTrue("renewed past the floor, hold or not", s.l.refreshDue())
+        // the row's wait after a failure still holds (no refresh every minute against a failing server)
+        s.api.override = { path, _ -> if (path == "/v1/model-key") s.api.reply(503, mapOf("error" to "lease_unavailable", "message" to "later")) else null }
+        s.l.refreshIfDue(s.pb.target, s.pb::roots)
+        assertTrue(s.l.record!!.failures > 0)
+        assertFalse("the row's wait", s.l.refreshDue())
+    }
+
+    /**
+     * The floor and the hold are kept in memory too. The renewal's lease, due at once in the Core's view, is accepted
+     * but its record cannot be written (the storage full: lease.json keeps the record before it, whose floor and hold
+     * have passed). The next tick must not ask again: an earlier version read the old record only, and asked at every
+     * minute's tick.
+     */
+    @Test
+    fun aRecordThatCannotBeWrittenStillHoldsTheFloor() {
+        val asked0 = 1
+        val s = aheadAndRenewed(write = false)
+        assertEquals("the renewal asked", asked0 + 1, s.api.seen.count { it == "model-key" })
+        assertEquals("the record before it stays", 0, s.l.record!!.dueRun)
+        assertFalse("the floor, in memory", s.l.refreshDue())
+        s.clock.pass(31 * 60_000L)
+        assertFalse("the hold of a lease due at once, in memory", s.l.refreshDue())
+    }
+
+    /**
+     * Spec fix 17 (18.4.7.4, contract 44.8 and 44.11 item 7), on the REAL Core (4.1.0-c4's source, quranlab-core
+     * c8377a2): a Core whose clock runs 2 days ahead (the boot clock jumps while the wall clock does not, as a c3 Core's
+     * clock ran ahead on iOS 18) refuses a fresh 24-hour lease as expired at its accept, and asks again in a loop. With the
+     * answer's signed `time` handed to `qlc_lease_time` before `qlc_lease_accept`, the time answers the Core's own ask, its
+     * clock is set back to the server's, and the same lease is taken.
+     */
+    @Test
+    fun aCoreTwoDaysAheadTakesAFreshLeaseOnceTheAnswersTimeGoesFirst() {
+        for (signed in listOf(false, true)) {
+            val s = install(past = false)
+            s.clock.bootMs += 2 * 86_400_000L
+            assertFalse("the lease ended in the view of a Core 2 days ahead", s.l.core()!!.tick().valid)
+            s.api.timeSigned = signed
+            try { s.open() } catch (_: LeaseFailure) {}
+            assertTrue("a lease was asked", s.api.seen.count { it == "model-key" } >= 2)
+            val st = s.l.core()!!.tick()
+            if (!signed) {
+                assertFalse("without the time the fresh lease is refused as expired (the Core 2 days ahead)", st.valid)
+                continue
+            }
+            assertTrue("with the time handed over first the fresh lease is taken", st.hasLease && st.valid)
+            assertTrue("the Core's clock is the server's again: ${st.now} against ${s.api.now()}", Math.abs(st.now - s.api.now()) <= 5)
+        }
+    }
+
+    /**
+     * Spec fix 17 (18.4.10, contract 44.8 item 1): a refusal goes to `qlc_refusal_accept`, which takes the body's `time`
+     * itself before the stop (the SDK makes no call of its own for it). After two days off and a reboot the Core's clock
+     * is two days behind, and a signed stop dated at the server's time is outside its 10 minutes: not verified. The same
+     * stop with the answer's `time` for the Core's own ask is judged at the server's time, and verified.
+     */
+    @Test
+    fun aSignedStopToACoreBehindIsJudgedAtTheTimeInItsBody() {
+        for (signed in listOf(false, true)) {
+            val s = install(past = false)
+            // two days off: the wall clock moves on, the boot clock starts again (a reboot the Core sees: a refresh owed)
+            s.clock.wallMs += 2 * 86_400_000L
+            s.clock.bootMs = 5_000
+            s.api.override = { path, body ->
+                if (path != "/v1/model-key") null else {
+                    val ih = hex(sha256(unb64u(body!!["install_key"] as String)))
+                    s.api.reply(403, linkedMapOf<String, Any?>("error" to "invalid_key", "reason" to "key_revoked",
+                        "signed" to ProtectedKit.signedRefusal(keyId, "key_revoked", ih, body["challenge"] as String, s.api.now()))
+                        .also { o -> if (signed) s.api.signedTime(body)?.let { o["time"] = it } })
+                }
+            }
+            assertTrue("a reboot the Core saw owes a refresh", s.l.refreshDue())
+            var failure: LeaseFailure? = null
+            s.l.refreshIfDue(s.pb.target, s.pb::roots) { failure = it }
+            assertEquals(1, s.api.seen.count { it == "model-key" } - 1)
+            val stopped = s.l.core()?.tick()?.stopped == true
+            assertEquals("the Core verified the stop (signed $signed)", signed, stopped)
+            assertEquals("the failure is a verified stop (signed $signed)", signed, failure?.stopped == true)
+        }
+    }
+    /**
+     * Contract 44.6 item 6: an update's lease attempt (the side lease) that brings no lease is never told to the Core:
+     * `qlc_lease_attempt` marks the lease the Core holds, the build in use's, and would begin its grace. Past the lease's
+     * exp, a side attempt answered 503 leaves the Core with no grace and the build in use's row as it was; the build in
+     * use's own attempt answered the same tells the Core, and its grace begins.
+     */
+    @Test
+    fun aSideLeaseThatBringsNoLeaseIsNeverToldToTheCore() {
+        val s = install()
+        val c = s.l.core()!!
+        assertFalse("no attempt since exp: no grace", c.grace().first)
+        s.api.override = { path, _ -> if (path == "/v1/model-key") HttpResponse(503, mapOf("content-type" to "application/json", "retry-after" to "900"),
+            Json.write(mapOf("error" to "lease_unavailable", "message" to "later")).toByteArray()) else null }
+        val window = ai.quranlab.tajweedformer.core.SideWindow()
+        val f = try { s.l.sideLease(s.pb.target, s.pb::roots, window); null } catch (f: LeaseFailure) { f }
+        assertTrue("the side attempt failed", f != null && !window.wasAccepted)
+        assertEquals("its Retry-After, the floor of its own row's wait", 900, f!!.retryAfterS)
+        assertFalse("not told to the Core: no grace", c.grace().first)
+        assertEquals("the build in use's row as it was", 0, s.l.record!!.failures)
+        // the build in use's own attempt, the same answer: told, and the grace begins
+        try { s.open() } catch (_: LeaseFailure) {}
+        assertTrue("the build in use's attempt is told: its grace", c.grace().first)
+        assertEquals(1, s.l.record!!.failures)
+    }
+
+    /** Contract 44.5 item 4: after a verified stop nothing is put back: the stop cleared the lease, and a put-back of the
+     *  kept lease would undo it in the Core. */
+    @Test
+    fun nothingIsPutBackAfterAVerifiedStop() {
+        val s = install(past = false)
+        assertTrue(s.l.kept(s.pb.manifest.build) != null)
+        s.api.override = { path, body ->
+            if (path != "/v1/model-key") null else {
+                val ih = hex(sha256(unb64u(body!!["install_key"] as String)))
+                s.api.reply(403, linkedMapOf<String, Any?>("error" to "invalid_key", "reason" to "key_revoked",
+                    "signed" to ProtectedKit.signedRefusal(keyId, "key_revoked", ih, body["challenge"] as String, s.api.now())))
+            }
+        }
+        val f = try { s.l.renew(s.pb.target, s.pb::roots); null } catch (f: LeaseFailure) { f }
+        val c = s.l.core()!!
+        assertTrue("a verified stop", f?.stopped == true && c.tick().stopped)
+        assertFalse("nothing put back", s.l.putBack(s.pb.manifest.build, s.pb.manifestBytes))
+        assertTrue("the Core stays stopped", c.tick().stopped && !c.tick().hasLease)
+    }
+    /** Contract 44.6 item 4: a lease asked of the server because an open met another build's lease (its own kept lease
+     *  could not go back) is asked at most once per build per 30 minutes, on disk and in memory. */
+    @Test
+    fun aReLeaseIsAskedOfTheServerOncePerBuildPer30Minutes() {
+        val s = install(past = false)
+        assertTrue(s.l.reLeaseAllowed("b1"))
+        assertFalse("again within 30 minutes", s.l.reLeaseAllowed("b1"))
+        assertTrue("each build has its own bound", s.l.reLeaseAllowed("b2"))
+        assertTrue("kept on disk", File(s.dir, "core/relet.json").readText().contains("b1"))
+        File(s.dir, "core/relet.json").delete()
+        assertFalse("and in memory", s.l.reLeaseAllowed("b1"))
+        s.clock.pass(31 * 60_000L)
+        assertTrue("30 minutes later", s.l.reLeaseAllowed("b1"))
+    }
+    /** Contract 44.7 item 2: a take that started before the side lease's answer came keeps that lease out of the Core
+     *  (nothing to put back): the answer is not accepted, and the Core keeps the lease it held. */
+    @Test
+    fun aSideLeaseAnsweredAfterATakeStartedNeverGoesIntoTheCore() {
+        val s = install(past = false)
+        val c = s.l.core()!!
+        val exp = c.tick().exp
+        s.clock.pass(60_000)
+        val window = ai.quranlab.tajweedformer.core.SideWindow()
+        s.api.override = { path, body ->
+            // the take starts while the answer is on its way
+            if (path == "/v1/model-key") { assertFalse("nothing in the Core yet", window.stop()); null } else null
+        }
+        val e = try { s.l.sideLease(s.pb.target, s.pb::roots, window); null } catch (x: Exception) { x }
+        assertTrue("stopped: $e", e is ai.quranlab.tajweedformer.core.SideStopped)
+        assertFalse(window.wasAccepted)
+        assertTrue("the answer is kept for the next window", s.l.kept(s.pb.manifest.build)!!.record.exp != exp)
+        assertEquals("the Core's lease is the one it held", exp, c.tick().exp)
+        assertEquals("the build in use's row as it was", 0, s.l.record!!.failures)
+    }
+    /** Contract 44.3 and 44.5 item 6 (amended 2026-12-05): inside an update's switching open ([LeaseClient.localOnly]) no
+     *  lease of that build is asked of the server, on this thread or another: a lease past its exp fails at once. */
+    @Test
+    fun theSwitchingOpenAsksNoLeaseOfTheUpdate() {
+        val s = install()
+        val asked = s.api.seen.count { it == "model-key" }
+        val f = try { s.l.localOnly(s.pb.manifest.build) { s.open() }; null } catch (f: LeaseFailure) { f }
+        assertTrue("no lease, no request: $f", f != null)
+        assertEquals("no request", asked, s.api.seen.count { it == "model-key" })
+        assertEquals("nothing recorded in the row", 0, s.l.record!!.failures)
+        // outside it, the open asks as before
+        s.open()
+        assertEquals(asked + 1, s.api.seen.count { it == "model-key" })
+    }
+    /** Contract 44.6 item 6: a stop answered to an update's side lease that the Core does not verify (a bad
+     *  signature) never touches the build in use's lease files: lease.json and its kept lease stay. */
+    @Test
+    fun anUnverifiedStopToASideLeaseLeavesTheBuildInUsesFiles() {
+        val s = install(past = false)
+        val record = File(s.dir, "core/lease.json").readText()
+        assertTrue(s.l.kept(s.pb.manifest.build) != null)
+        s.api.override = { path, _ ->
+            if (path == "/v1/model-key") s.api.reply(403, mapOf("error" to "invalid_key", "reason" to "key_revoked", "signed" to "bm90LnNpZ25lZA.AAAA")) else null
+        }
+        val f = try { s.l.sideLease(s.pb.target, s.pb::roots, ai.quranlab.tajweedformer.core.SideWindow()); null } catch (f: LeaseFailure) { f }
+        assertTrue("refused, not a verified stop: $f", f != null && !f.stopped)
+        assertEquals("lease.json as it was", record, File(s.dir, "core/lease.json").readText())
+        assertTrue("its kept lease stays", s.l.kept(s.pb.manifest.build) != null)
+        assertTrue("the Core's lease stays", s.l.core()!!.tick().valid)
     }
 }

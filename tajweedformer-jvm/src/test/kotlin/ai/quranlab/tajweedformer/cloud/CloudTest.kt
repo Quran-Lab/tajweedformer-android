@@ -16,7 +16,7 @@ import org.junit.Test
 import java.io.File
 import java.nio.file.Files
 
-/** The platform client (docs/platform-client.md and the API it talks to) against [StubQlab] on 127.0.0.1. */
+/** The platform client (and the API it talks to) against [StubQlab] on 127.0.0.1. */
 class CloudTest : OpenChecked() {
     private lateinit var stub: StubQlab
     private lateinit var dir: File
@@ -482,7 +482,7 @@ class CloudTest : OpenChecked() {
         assertEquals(mapOf("le_60" to 1.0, "le_1200" to 1.0), b["session_s"])
     }
 
-    /** SDK 4.0 (owner, 11-16): the signed config's flags.analytics is the only off switch; no app option exists. */
+    /** SDK 4.0: the signed config's flags.analytics is the only off switch; no app option exists. */
     @Test fun theServersSwitchIsTheOnlyOffSwitchAndDropsEverything() {
         val c = cloud()
         session(c)

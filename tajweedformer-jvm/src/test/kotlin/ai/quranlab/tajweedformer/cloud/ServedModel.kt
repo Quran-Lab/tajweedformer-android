@@ -106,7 +106,8 @@ internal class ServedModel private constructor(
                 ex.close()
                 return@createContext
             }
-            val path = ex.requestURI.path
+            // a folder as the server names it (under `/models`, 18.4.1 item 4) is the same folder
+            val path = ex.requestURI.path.let { if (it.startsWith("/models/")) it.removePrefix("/models") else it }
             val extra = others.entries.firstOrNull { path.startsWith("/$REPO/${it.key}/$FOLDER/") }
             val rel = if (path.startsWith(prefix)) path.removePrefix(prefix)
                 else extra?.let { "${it.key}/" + path.removePrefix("/$REPO/${it.key}/$FOLDER/") }

@@ -115,7 +115,7 @@ on real recitation the 80-band log-mel features the model reads differ from the 
 
 On by default, anonymous by construction: sums and histograms, no audio, text, identifiers or times finer than
 the UTC day. Off only with the signed config's `flags.analytics: false`: SDK 4.0 has no app option that turns it
-off (Quran Lab's decision of 11-16).
+off.
 
 ### Deltas during the day (2.0.1)
 
@@ -139,6 +139,7 @@ The body is telemetry v2 (`"v": 2`, `day`, `product`, `platform`, `sdk_version`,
 | `launches` | app launches: cold starts and returns from the background |
 | `ayahs` | ayahs the learner completed (scored) |
 | `surah_ayahs` | per surah, `"1"` to `"114"`, the ayahs completed |
+| `ayah_counts`, `ayah_counts_dropped` | SDK 4.1.0: per ayah, `"<surah>:<ayah>"`, how many takes the SDK placed itself held it (at most 2,000 ayahs a day's delta, the most recited kept), and how many ayahs were left out past that |
 | `words` | words scored |
 | `rule_checks`, `rule_flags` | per tajweed rule or class id (`vowel_sub` ... `insertion`, `madd`, `qalqalah`, `gemination`, `word`), how many were checked and how many of those were flagged |
 | `share_asked`, `share_yes`, `share_no` | the sharing sheet was shown, the learner chose to share, the learner declined |
