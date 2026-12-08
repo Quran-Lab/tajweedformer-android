@@ -157,6 +157,8 @@ public class TajweedSession internal constructor(
         if (silence) {
             silencedAt = c.index + 1
             inner.stopAfter(silencedAt)
+            // what the microphone gave after the silence is not part of the take
+            dropBacklog = true
         }
         sendChunk(TajweedChunk(c.index, c.firstFrame * 40L, (c.firstFrame + c.full.n40) * 40L, c.firstFrame, b, hasSpeech,
             TajweedHeads(c.heads, vocabulary, c.firstFrame, options.topK), decoded))
@@ -224,6 +226,7 @@ public class TajweedSession internal constructor(
     /** Ends the take and keeps nothing: [chunks] fails with `cancelled`, the microphone stops. */
     public fun cancel() {
         if (!ending.compareAndSet(false, true)) return
+        dropBacklog = true
         stop()
         inner.cancel()
         settle(counts = false)
@@ -270,13 +273,24 @@ public class TajweedSession internal constructor(
 
     // ---- the SDK's own feeds (listen) ----
 
-    /** Feeds the take from the microphone until it ends: an interruption pauses it, a route change opens the capture again. */
+    /**
+     * Feeds the take from the microphone until it ends: an interruption pauses it, a route change opens the capture
+     * again.
+     *
+     * Two loops (SDK 4.1.1). The capture loop only reads the microphone and puts what it read in a [MicBacklog]; the
+     * engine loop hands the backlog to the engine as fast as the engine takes it. Up to 4.1.0 one loop did both, so an
+     * engine call longer than the recorder's buffer lost the audio that came meanwhile. When the take ends, the audio
+     * captured before the end still goes to the engine, so `finish()` returns the take up to the moment it was called;
+     * after an end on silence (whose later audio is not part of the take) or a cancel it is dropped.
+     */
     internal fun feedFrom(input: AudioInput, first: AudioCapture, listenerRef: MicListener) {
         val rate = first.sampleRate
         var capture: AudioCapture? = first
         inner.live.source = "microphone"
         listenerRef.session = this
         micListener = listenerRef
+        val kept = MicBacklog(rate)
+        backlog = kept
         // a read gives about 20 ms of audio, so the loop sees a pause, a route change or the end within that time
         // The capture opened again for this take, at the take's rate: the rate the Session was told when it started
         // is the rate of every sample it gets. A device that gives another rate than it was asked for is not used.
@@ -288,13 +302,43 @@ public class TajweedSession internal constructor(
             }
             return c
         }
-        feeder = scope.launch(Dispatchers.IO) {
+        // the engine's side: what the capture kept, in order, until the capture stopped and all of it was taken
+        val engineLoop = scope.launch(Dispatchers.IO) {
+            try {
+                while (true) {
+                    val piece = kept.take() ?: break
+                    if (dropBacklog) break
+                    // 30.1: when the newest sample of this piece was read
+                    inner.live.takenAtMs = piece.takenAtMs
+                    inner.append(piece.samples, 0, piece.length)
+                    if (inner.atLimit) {
+                        // the take holds all it may: the microphone stops (the capture loop sees the end)
+                        if (!ending.get()) scope.launch { endBy(TajweedEvent.Ended.Reason.LIMIT) }
+                        break
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                // the engine failed under this take (a cancel's session_closed is no failure: the take is ending)
+                if (!ending.get()) {
+                    val error = TajweedError.of(e)
+                    scope.launch { endBy(TajweedEvent.Ended.Reason.ERROR, error) }
+                }
+            } finally {
+                kept.close()
+            }
+        }
+        val captureLoop = scope.launch(Dispatchers.IO) {
             // an interruption ended and the microphone is being opened again: a failure here is the interruption's
             var resuming = false
             // 30.1: the audio's schedule, for a live promotion's late chunks: the first read of each capture, then its
-            // samples (a read that comes late, because the engine held this loop, carries older audio)
+            // samples (reads are on the microphone's own schedule now: nothing holds this loop)
             var micAt0 = -1L
             var micN = 0L
+            // the take's limit in input samples: the microphone stops there
+            var held = 0L
+            val most = inner.maxSamples
             try {
                 while (isActive && !ending.get()) {
                     if (listenerRef.paused) {
@@ -324,13 +368,11 @@ public class TajweedSession internal constructor(
                             micN = 0
                         }
                         micN += buffer.size
-                        inner.live.takenAtMs = micAt0 + micN * 1000 / rate
-                        inner.append(buffer)
-                    }
-                    if (inner.atLimit) {
-                        // the take holds all it may: the microphone stops here (the capture closes below)
-                        scope.launch { endBy(TajweedEvent.Ended.Reason.LIMIT) }
-                        break
+                        val piece = if (held + buffer.size > most) buffer.copyOf((most - held).toInt()) else buffer
+                        held += piece.size
+                        if (piece.isNotEmpty() && !kept.put(piece, micAt0 + micN * 1000 / rate)) break
+                        // the take holds all it may: the microphone stops here (the engine loop ends the take there)
+                        if (held >= most) break
                     }
                 }
             } catch (e: CancellationException) {
@@ -345,9 +387,21 @@ public class TajweedSession internal constructor(
                 }
             } finally {
                 try { capture?.close() } catch (_: Exception) {}
+                // the engine loop takes what is left, then stops
+                kept.close()
             }
         }
+        feeder = scope.launch {
+            captureLoop.join()
+            engineLoop.join()
+        }
     }
+
+    /** The take's microphone backlog (a `listen` take from the microphone): what waits for the engine, what was dropped. */
+    @Volatile internal var backlog: MicBacklog? = null
+
+    /** Set when the audio still waiting for the engine is not part of the take: an end on silence, a cancel. */
+    @Volatile private var dropBacklog = false
 
     /** The microphone's signals for one take. */
     internal class MicListener : AudioInputListener {

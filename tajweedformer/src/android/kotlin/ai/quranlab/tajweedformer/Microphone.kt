@@ -123,8 +123,10 @@ internal class AndroidMicrophone(context: Context) : AudioInput {
         val min = AudioRecord.getMinBufferSize(rate, channel, encoding)
         if (min <= 0) throw RecognizerException.MicrophoneUnavailable("no recording at $rate Hz")
         val frame = rate / 50
+        // SDK 4.1.1: a second of audio (4 bytes a float sample). Reads still return every 20 ms; the buffer is what the
+        // recorder keeps when a read comes late (it was 80 ms, and what came after that was lost)
         val record = try {
-            AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, channel, encoding, maxOf(min, frame * 4 * 4))
+            AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, channel, encoding, maxOf(min, rate * 4))
         } catch (e: Exception) {
             throw RecognizerException.MicrophoneUnavailable(e.message ?: e.javaClass.simpleName)
         }

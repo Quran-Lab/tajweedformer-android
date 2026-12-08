@@ -699,7 +699,7 @@ internal class RecognizerSession internal constructor(
     private val events = Channel<EngineChunk>(Channel.UNLIMITED)
     private val kept = ArrayList<HeadValues>()
     /** The input samples this take may hold; audio given beyond them is not part of the take. */
-    private val maxSamples = recognizer.maxTakeMs * info.sampleRate / 1000
+    internal val maxSamples = recognizer.maxTakeMs * info.sampleRate / 1000
     private var stream: TajweedEngineStream? = null
     private val lock = Any()
     private var done = false
