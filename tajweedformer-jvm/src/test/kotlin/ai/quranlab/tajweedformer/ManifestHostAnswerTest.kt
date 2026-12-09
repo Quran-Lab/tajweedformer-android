@@ -76,15 +76,15 @@ class ManifestHostAnswerTest : OpenChecked() {
         }
     }
 
-    /** A signed manifest of a build that needs SDK 4.1.1 (this SDK is 4.1.0), [revision] making other bytes. */
+    /** A signed manifest of a build that needs SDK 4.1.2 (this SDK is 4.1.1), [revision] making other bytes. */
     private fun later(revision: String = "v4.0-later.1"): ByteArray =
-        TestKit.sign(TestKit.manifest(TestKit.v4Files(), minSdk = "4.1.1", revision = revision)).toJson().toByteArray(Charsets.UTF_8)
+        TestKit.sign(TestKit.manifest(TestKit.v4Files(), minSdk = "4.1.2", revision = revision)).toJson().toByteArray(Charsets.UTF_8)
 
     private fun build(bytes: ByteArray) = TestKit.sha(bytes).take(40)
 
     @Test
     fun theBuildsOwnManifestThatThisSdkCannotRunIsTheFirstHostsAnswer() {
-        assertFalse("this SDK is below 4.1.1", ModelManifest.versionAtLeast(SdkInfo.VERSION, "4.1.1"))
+        assertFalse("this SDK is below 4.1.2", ModelManifest.versionAtLeast(SdkInfo.VERSION, "4.1.2"))
         val bytes = later()
         val run = Run(mapOf(A to bytes, B to bytes), build(bytes))
         val root = temp()
@@ -138,9 +138,9 @@ class ManifestHostAnswerTest : OpenChecked() {
         assertEquals(mapOf(B to 1), wrong.meter.files)
         assertEquals("invalid_answer", wrong.e.lastFailover!!.reason)
 
-        // unsigned (a build that needs 4.1.1 too, so only the signature, checked before the version, refuses it): every
+        // unsigned (a build that needs 4.1.2 too, so only the signature, checked before the version, refuses it): every
         // host asked, and the first host's refusal is the error
-        val unsigned = TestKit.manifest(TestKit.v4Files(), minSdk = "4.1.1").toJson().toByteArray(Charsets.UTF_8)
+        val unsigned = TestKit.manifest(TestKit.v4Files(), minSdk = "4.1.2").toJson().toByteArray(Charsets.UTF_8)
         val u = Run(mapOf(A to unsigned, B to unsigned), build(unsigned))
         val y = u.manifest(temp())
         assertTrue("signature_invalid, not $y", y is RecognizerException.SignatureInvalid)

@@ -1,5 +1,21 @@
 # Changelog
 
+## 4.1.1
+
+The microphone no longer loses audio while the engine is slow. No change is needed in an app.
+
+- **No audio lost while the engine is slow.** A `listen` take now reads the microphone on its own, and the engine takes
+  the audio from there as fast as it can. Up to 4.1.0 the take waited for the engine before it read more audio, so
+  when a chunk took longer than about 80 ms (a busy phone, a slow one), the audio that arrived meanwhile was lost and
+  the take's timeline stayed behind the learner for good. Now every captured sample is kept until the engine takes it,
+  and the engine catches up. At most 60 seconds of audio wait; a take that ends on silence, or is cancelled, drops
+  what still waits.
+- **`finish()` returns everything captured before it was called.** The audio still waiting for the engine when the
+  app calls `finish()` is run before the take ends, so the take's heads and its last chunk cover the learner's
+  recitation up to that moment.
+- **The recorder holds a second of audio.** The SDK opens Android's recorder with one second of buffer (it was about
+  80 ms). Reads still come every 20 ms, so nothing waits longer; the buffer only keeps audio when a read is late.
+
 ## 4.1.0
 
 An update never stops a working install, and the whole reference data. No change is needed in an app; the reference
