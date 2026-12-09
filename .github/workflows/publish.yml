@@ -3,35 +3,34 @@ name: Publish to Maven Central
 # Started by hand on a tag (Actions, Publish to Maven Central, Run workflow, Use workflow from: Tags).
 # Tests, then ONE signed bundle with ai.quranlab:tajweedformer and ai.quranlab:tajweedformer-compose, then the
 # Central Portal upload. `publishing` decides what the Portal does with it:
-#   USER_MANAGED (the default, SDK 4.0.0): the Portal validates the bundle and keeps it. The run waits until the
-#     deployment is VALIDATED and stops there; nothing is on Maven Central until someone with the namespace presses
-#     Publish on that deployment at https://central.sonatype.com/publishing/deployments (or Drop, to discard it).
-#   AUTOMATIC: the Portal publishes it to Maven Central without a person once it validates; the run waits until
-#     PUBLISHED.
+#   AUTOMATIC (the default since 2026-12-09): the Portal publishes it to Maven Central without a person once it
+#     validates; the run waits until PUBLISHED.
+#   USER_MANAGED: the Portal validates the bundle and keeps it. The run waits until the deployment is VALIDATED and
+#     stops there; nothing is on Maven Central until the workflow "Publish one validated deployment" publishes it (or
+#     someone presses Publish at https://central.sonatype.com/publishing/deployments, or Drop to discard it).
 # Either way the run fails, with the Portal's reasons, when validation fails or the state it waits for does not come
 # within 30 minutes.
 #
 # One bundle, one deployment: the Compose artifact works only with the core of exactly the same version, so both
 # artifacts of a version are published or neither is. The Portal validates a deployment as a whole.
 #
-# 3.x publishes AUTOMATIC since 2026-11-13, by Quran Lab's decision. SDK 4.0.0 is staged USER_MANAGED: Quran Lab
-# presses Publish on the Portal. A version published to Maven Central can never be taken back or replaced, so
-# nothing is tagged before CI on main is green and the release's final check passes, and this workflow runs only on
-# a tag that equals tajweedformer.version, after the tests and the monitor check below. A two-artifact deployment
-# left waiting is published on the Portal itself (the workflow "Publish one validated deployment" takes a deployment
-# of the core alone).
+# 3.x publishes AUTOMATIC since 2026-11-13, and 4.x since 2026-12-09, by Quran Lab's decision: no person presses
+# Publish. A version published to Maven Central can never be taken back or replaced, so nothing is tagged before CI on
+# main is green and the release's final check passes, and this workflow runs only on a tag that equals
+# tajweedformer.version, after the tests and the monitor check below. A deployment left VALIDATED by a USER_MANAGED run
+# is published by the workflow "Publish one validated deployment" (publish-deployment.yml).
 
 on:
   workflow_dispatch:
     inputs:
       publishing:
-        description: "USER_MANAGED: validate and wait for Publish on the Central Portal. AUTOMATIC: publish once valid"
+        description: "AUTOMATIC: publish once valid. USER_MANAGED: validate only, publish later with publish-deployment"
         required: true
         type: choice
         options:
-          - USER_MANAGED
           - AUTOMATIC
-        default: USER_MANAGED
+          - USER_MANAGED
+        default: AUTOMATIC
 
 permissions:
   contents: read
