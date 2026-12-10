@@ -53,6 +53,11 @@ class PublicContractTest : OpenChecked() {
         val fn = Regex("^public (?:suspend )?fun (?:<[^>]+> )?(\\w+)\\(")
         assertEquals(listOf("SharingSettings", "SharingSheetHost", "TajweedClient", "TajweedClient"),
             sources().flatMap { f -> f.readLines().mapNotNull { fn.find(it)?.groupValues?.get(1) } }.sorted())
+        // the public extension functions: Android's entry points to the SDK's own dialogs of the settings rows (SDK
+        // 4.1.2), for an app that draws its own rows
+        val ext = Regex("^public fun (?:<[^>]+> )?(\\w+\\.\\w+)\\(")
+        assertEquals(listOf("TajweedSharing.confirmDelete", "TajweedSharing.showRecoveryCode", "TajweedSharing.showWhatIsShared"),
+            sources().flatMap { f -> f.readLines().mapNotNull { ext.find(it)?.groupValues?.get(1) } }.sorted())
         // nothing is public by default: explicit API mode in every library module
         for (m in listOf("tajweedformer", "tajweedformer-jvm", "tajweedformer-compose")) {
             assertTrue("$m is not in explicit API mode", "explicitApi()" in File(root, "$m/build.gradle.kts").readText())

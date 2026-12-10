@@ -33,6 +33,7 @@ import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.animation.PathInterpolator
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
@@ -44,10 +45,12 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
  * Every line the design's height, the glyphs centred in it, the first and last line included (CSS line-height, and
@@ -319,12 +322,22 @@ internal class SheetKit(val ctx: Context, val look: SheetLook) {
     }
 }
 
-/** The design's switch, drawn the same in both toolkits: a track in the accent when on, a white thumb. */
+/**
+ * The design's switch, drawn the same in both toolkits: a track in the accent when on, a white thumb. Since 4.1.2 it
+ * moves as a platform switch does ([SheetDesign.SWITCH_MS]): the thumb slides and the track's colour passes over, on
+ * the platform's animation clock (at once where the system turns animations off); a state set before the view is on
+ * screen is drawn at once.
+ */
 internal class SheetSwitch(ctx: Context, private val c: SheetColors, private val rtl: Boolean) : View(ctx), Checkable {
     private var on = false
     var onChange: ((Boolean) -> Unit)? = null
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val box = RectF()
+
+    /** Where the drawing is: 0 off, 1 on, between while it moves. */
+    internal var progress = 0f
+        private set
+    private var move: ValueAnimator? = null
 
     init {
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -338,14 +351,12 @@ internal class SheetSwitch(ctx: Context, private val c: SheetColors, private val
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
-        paint.color = if (on) c.accent else c.switchOff
+        paint.color = SheetDesign.switchTrack(c, progress)
         box.set(0f, 0f, w, h)
         canvas.drawRoundRect(box, h / 2, h / 2, paint)
         val inset = dpf(SheetDesign.THUMB_INSET)
-        val r = h / 2 - inset
-        val end = on != rtl
         paint.color = c.thumb
-        canvas.drawCircle(if (end) w - inset - r else inset + r, h / 2, r, paint)
+        canvas.drawCircle(SheetDesign.thumbCentre(w, h, inset, progress, rtl), h / 2, h / 2 - inset, paint)
     }
 
     override fun isChecked(): Boolean = on
@@ -356,8 +367,35 @@ internal class SheetSwitch(ctx: Context, private val c: SheetColors, private val
     fun set(checked: Boolean, notify: Boolean) {
         if (on == checked) return
         on = checked
-        invalidate()
+        moveTo(if (checked) 1f else 0f)
         if (notify) onChange?.invoke(checked)
+    }
+
+    /** To [target]: at once while the view is not on screen, else in [SheetDesign.SWITCH_MS] for the whole way. */
+    private fun moveTo(target: Float) {
+        move?.cancel()
+        move = null
+        if (!isAttachedToWindow || !isLaidOut || progress == target) {
+            progress = target
+            invalidate()
+            return
+        }
+        move = ValueAnimator.ofFloat(progress, target).apply {
+            duration = (SheetDesign.SWITCH_MS * abs(target - progress)).roundToLong()
+            interpolator = PathInterpolator(0.4f, 0f, 0.2f, 1f)
+            addUpdateListener {
+                progress = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        // a move cut short ends where it was going
+        move?.let { move = null; it.end() }
+        progress = if (on) 1f else 0f
+        super.onDetachedFromWindow()
     }
 
     override fun toggle() { isChecked = !on }

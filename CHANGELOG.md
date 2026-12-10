@@ -1,5 +1,46 @@
 # Changelog
 
+## 4.1.2
+
+The engine keeps pace on a busy phone, and the sharing settings fit an app's own settings screen. No change is needed
+in an app: `SharingSettings` and `SharingSettingsView` look and work as before, and everything new is an addition.
+
+- **The engine no longer stalls on a busy phone.** The SDK ships the Quran Lab Core 4.1.1-c4. Up to 4.1.1 every
+  step of a chunk waited for the slowest of the engine's threads to get a CPU core, and a chunk has hundreds of
+  steps, so on a busy phone (another app at work, the system's own jobs) a chunk could take seconds where it needs
+  milliseconds: one take on a Galaxy S22 stalled for 22.7 seconds. Now a step ends as soon as its work is done, and
+  when threads keep coming late the engine first lets them leave a busy core, then works with fewer of them until
+  the phone is calm again. The output is the same bit for bit; only the waiting is gone.
+- **Your own switch in `SharingSettings`.** The Compose settings rows take the app's switch for "Share my
+  recitations": `SharingSettings(client, switch = { checked, onCheckedChange -> Switch(checked, onCheckedChange) })`
+  draws your Material `Switch` (or any other) there, so it looks and moves like the other switches of your settings
+  screen and follows your `MaterialTheme`. Only the drawing is yours: the row's words, its place, what on and off do,
+  and the whole row as one switch for TalkBack and for a tap stay the SDK's. Without `switch` the rows draw the
+  sheet design's switch, as before.
+- **The design's switch moves.** The SDK's own switch (Compose and Views) now slides between on and off as a
+  platform switch does: the thumb moves and the track's colour passes from grey to the accent in 200 ms. It changes
+  at once when the system turns animations off, and it looks exactly as before at rest.
+- **`client.sharing.isOnFlow`.** `isOn` as a `StateFlow<Boolean>`, for an app that draws its own settings row: it
+  changes whenever sharing goes on or off, by `setOn`, by the learner's "Share" on the SDK's sheet, and by a
+  deletion once Quran Lab's server took it. In Compose: `val on by client.sharing.isOnFlow.collectAsState()`.
+  `isOn` is unchanged.
+- **The SDK's dialogs for your own rows.** `client.sharing.showWhatIsShared(activity)`,
+  `client.sharing.confirmDelete(activity)` and `client.sharing.showRecoveryCode(activity)` open the same dialogs as
+  the rows of `SharingSettings`: the SDK's words, its confirmation, the signed deletion and the recovery code's
+  protected window. `confirmDelete` takes an optional callback that runs once the outcome is on screen (not when the
+  learner cancels). Each takes the `SharingTheme` too (`SharingTheme.current` by default). From Java they are static
+  methods of `TajweedSharingAndroid`.
+- **The settings rows follow the state.** While `SharingSettings` or `SharingSettingsView` is on screen, its switch
+  follows every change of the state (a deletion from your own row included), so `refresh()` is no longer needed for
+  that. Taps on the switch run in the order they were made, off the main thread, and the switch shows the last tap
+  until they have run.
+- **`SharingSettings` finds its activity behind a wrapped context.** The three dialog rows did nothing when the
+  composition's context was a `ContextWrapper` around the activity (some dependency injection libraries and themed
+  contexts do this); they now open their dialogs there too.
+- **The example app against the AAR as a file.** `examples/quickstart` built with `-PsdkAar=<file>` names all four
+  of the AAR's dependencies: Play Integrity was missing from its list, so the shrunk release build failed there. A
+  test keeps the list equal to the library's own dependencies.
+
 ## 4.1.1
 
 The microphone no longer loses audio while the engine is slow. No change is needed in an app.

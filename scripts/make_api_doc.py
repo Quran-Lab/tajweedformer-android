@@ -49,7 +49,10 @@ def signature(lines, i):
     text = re.sub(r"\s+get\(\)$", "", text)
     text = re.sub(r"\s+(by lazy|by)$", "", text)
     text = re.sub(r"\s*=$", "", text)
-    return re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+", " ", text).strip()
+    # a declaration written over several lines, one parameter a line, reads as one line: no space after "(", no
+    # trailing comma before ")"
+    return re.sub(r",\s*\)", ")", re.sub(r"\(\s+", "(", text))
 
 
 def declarations(path):

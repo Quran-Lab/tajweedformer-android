@@ -3,6 +3,7 @@ package ai.quranlab.tajweedformer
 import ai.quranlab.tajweedformer.sharing.Contribution
 import ai.quranlab.tajweedformer.sharing.Sharing
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 
 /**
@@ -12,12 +13,13 @@ import kotlinx.coroutines.withContext
  * never asked again), and while the learner said yes ([isOn]) every take is shared whole, in the background.
  * Developers never receive recordings.
  *
- * What an app does with it: nothing (the default), or a settings row ([isOn], [setOn]), its own moment to ask
- * ([ask]), its own wording ([setWording]), the learner's deletion ([delete], [recoveryCode]), and, when it captures
- * audio between takes itself, [feed].
+ * What an app does with it: nothing (the default), or a settings row ([isOn] or [isOnFlow], [setOn]), its own moment
+ * to ask ([ask]), its own wording ([setWording]), the learner's deletion ([delete], [recoveryCode]), and, when it
+ * captures audio between takes itself, [feed]. On Android an app's own settings rows open the SDK's own dialogs for
+ * the other three rows: `showWhatIsShared`, `confirmDelete` and `showRecoveryCode` (SDK 4.1.2).
  */
 public class TajweedSharing internal constructor(private val client: TajweedClient) {
-    private val inner: Sharing get() = client.cloud.sharing
+    internal val inner: Sharing get() = client.cloud.sharing
 
     /**
      * The SDK may ask here now: a signed config is in force, Quran Lab's incident switch (`flags.contributions`, for
@@ -27,6 +29,17 @@ public class TajweedSharing internal constructor(private val client: TajweedClie
 
     /** The learner said yes and has not turned it off. */
     public val isOn: Boolean get() = inner.isOn
+
+    /**
+     * [isOn] as a `StateFlow`, for an app's own settings row (SDK 4.1.2): its value is always [isOn], and it changes
+     * whenever sharing goes on or off, whoever changes it: [setOn], the learner's "Share" on the SDK's sheet, a
+     * deletion ([delete], or `confirmDelete` on Android), and the SDK's own settings rows. It may be collected on any
+     * thread; in Compose, `val on by client.sharing.isOnFlow.collectAsState()`.
+     *
+     * A deletion changes it only once Quran Lab's server took the request: while the request is on its way sharing
+     * is still on, and a deletion the server did not take changes nothing.
+     */
+    public val isOnFlow: StateFlow<Boolean> get() = inner.isOnFlow
 
     /**
      * The settings switch. Off ends the upload in progress and deletes the queue of recordings not sent yet; the SDK

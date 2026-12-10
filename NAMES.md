@@ -54,7 +54,7 @@ explicit API mode, and the Quran Lab Core inside it has no public Kotlin name at
 | `TajweedSessionOptions` | class |  | `context`, `sampleRate`, `heads`, `backend`, `topK`, `endOnSilenceMs`, `pace` |
 | `TajweedSessionOptions.Backend` | enum class |  |  |
 | `TajweedSessionOptions.Pace` | enum class |  |  |
-| `TajweedSharing` | class | `setOn`, `ask`, `feed`, `summary`, `delete`, `setWording` | `isAvailable`, `isOn`, `items`, `recoveryCode` |
+| `TajweedSharing` | class | `setOn`, `ask`, `feed`, `summary`, `delete`, `setWording` | `isAvailable`, `isOn`, `isOnFlow`, `items`, `recoveryCode` |
 | `TajweedToken` | class |  | `id`, `name`, `firstMs`, `peakMs`, `lastMs`, `confidence` |
 | `TajweedTokens` | class | `name`, `id` | `count`, `blank`, `wordBar`, `names` |
 | `TajweedWord` | class |  | `index`, `tokens`, `text`, `firstMs`, `lastMs`, `confidence` |
@@ -68,6 +68,7 @@ explicit API mode, and the Quran Lab Core inside it has no public Kotlin name at
 | `SharingTheme` | class |  | `background`, `text`, `secondaryText`, `accent`, `cornerRadiusDp`, `typeface`, `titleSizeSp`, `bodySizeSp`, `titleTypeface`, `dark` |
 | `SharingTheme.Companion` | companion object |  | `current` |
 | `TajweedClientAndroid.kt` | top-level functions | `TajweedClient` |  |
+| `TajweedSharingAndroid.kt` | top-level functions | `TajweedSharing.showWhatIsShared`, `TajweedSharing.confirmDelete`, `TajweedSharing.showRecoveryCode` |  |
 
 ## Desktop JVM only
 

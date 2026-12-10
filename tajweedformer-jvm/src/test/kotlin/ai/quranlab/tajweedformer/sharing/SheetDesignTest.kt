@@ -149,4 +149,64 @@ class SheetDesignTest : OpenChecked() {
         // line heights follow the size: 24 / 15.5 of the size at any font scale
         assertEquals(24f / 15.5f, SheetDesign.body(latin).lineHeightEm, 1e-6f)
     }
+
+    /**
+     * The settings switch (SDK 4.1.2, the design README's "The settings switch"): at rest exactly the drawing it always
+     * was (the off colour or the accent, the thumb at the leading or the trailing end, mirrored in a right to left deck),
+     * and between the two the thumb's place and the track's colour in the same proportion.
+     */
+    @Test fun theSwitchAtRestIsTheDesignsAndBetweenItMovesInOneProportion() {
+        for (dark in listOf(false, true)) for (accent in listOf(null, 0xFF007AFF.toInt(), 0xFFFFD54F.toInt())) {
+            val k = SheetDesign.colors(dark, accent = accent)
+            assertEquals(k.switchOff, SheetDesign.switchTrack(k, 0f))
+            assertEquals(k.accent, SheetDesign.switchTrack(k, 1f))
+            // an animation's overshoot or a value past either end draws the end
+            assertEquals(k.switchOff, SheetDesign.switchTrack(k, -0.2f))
+            assertEquals(k.accent, SheetDesign.switchTrack(k, 1.3f))
+            assertEquals(SheetDesign.mix(k.accent, k.switchOff, 0.5f), SheetDesign.switchTrack(k, 0.5f))
+            // channel by channel, every step lies between the two ends
+            for (i in 1..9) {
+                val c = SheetDesign.switchTrack(k, i / 10f)
+                for (shift in listOf(16, 8, 0)) {
+                    val v = (c shr shift) and 0xFF
+                    val a = (k.switchOff shr shift) and 0xFF
+                    val b = (k.accent shr shift) and 0xFF
+                    assertTrue("${hex(c)} at ${i / 10f}", v in minOf(a, b)..maxOf(a, b))
+                }
+            }
+        }
+        // the thumb in the design's units: 52 by 32, inset 3, so its centre is 16 from the edge it rests at (a radius of 13)
+        val w = SheetDesign.SWITCH_W
+        val h = SheetDesign.SWITCH_H
+        val inset = SheetDesign.THUMB_INSET
+        assertEquals(16f, SheetDesign.thumbCentre(w, h, inset, 0f, rtl = false), 0f)
+        assertEquals(36f, SheetDesign.thumbCentre(w, h, inset, 1f, rtl = false), 0f)
+        assertEquals(36f, SheetDesign.thumbCentre(w, h, inset, 0f, rtl = true), 0f)
+        assertEquals(16f, SheetDesign.thumbCentre(w, h, inset, 1f, rtl = true), 0f)
+        assertEquals(26f, SheetDesign.thumbCentre(w, h, inset, 0.5f, rtl = false), 1e-4f)
+        assertEquals(26f, SheetDesign.thumbCentre(w, h, inset, 0.5f, rtl = true), 1e-4f)
+        // at rest exactly the 4.1.1 drawing's place, in pixels at every density the tests know
+        for (density in listOf(1f, 1.5f, 2f, 2.625f, 3f, 3.5f)) {
+            val pw = w * density
+            val ph = h * density
+            val pi = inset * density
+            val r = ph / 2 - pi
+            for (rtl in listOf(false, true)) for (on in listOf(false, true)) {
+                val end = on != rtl
+                assertEquals("$density $rtl $on", if (end) pw - pi - r else pi + r,
+                    SheetDesign.thumbCentre(pw, ph, pi, if (on) 1f else 0f, rtl), 0f)
+            }
+        }
+        // monotonic from the leading end to the trailing one, and past either end it stays there
+        var last = -1f
+        for (i in 0..20) {
+            val x = SheetDesign.thumbCentre(w, h, inset, i / 20f, rtl = false)
+            assertTrue(x > last)
+            last = x
+        }
+        assertEquals(36f, SheetDesign.thumbCentre(w, h, inset, 1.1f, rtl = false), 0f)
+        assertEquals(16f, SheetDesign.thumbCentre(w, h, inset, -0.1f, rtl = false), 0f)
+        // the move takes the design's 200 ms
+        assertEquals(200, SheetDesign.SWITCH_MS)
+    }
 }

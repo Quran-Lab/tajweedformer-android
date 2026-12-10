@@ -158,7 +158,7 @@ dependencyResolutionManagement { repositories { google(); mavenCentral() } }
 dependencies { implementation("ai.quranlab:tajweedformer:4.1.1") }
 ```
 
-
+Maven Central serves 4.1.1 today. 4.1.2 follows there once it is released; the quick start below is the same for both.
 
 The AAR carries the Quran Lab Core (`libqlcore.so`) and depends on LiteRT 2.2.0, kept for NPU builds; at 4.0's launch
 every phone runs the Core's CPU engine. Then add your app's signing certificates on your Android key's page at
@@ -593,7 +593,8 @@ The sheet and "What is shared" show copy deck `2026-11-19.1` (consent version `s
 languages. A learner who said yes under an earlier wording keeps that yes and the version they agreed to, and is not
 asked again.
 
-- `client.sharing` (`TajweedSharing`): `isAvailable`, `isOn`, `setOn(false)` (ends the upload in progress and deletes the
+- `client.sharing` (`TajweedSharing`): `isAvailable`, `isOn` (and `isOnFlow`, the same as a `StateFlow` that changes
+  with every change, 4.1.2), `setOn(false)` (ends the upload in progress and deletes the
   unsent queue; what the system had already taken of the segment being sent may still go out), `ask()` (the ask
   at the app's moment, only when one is due by the SDK's own rules, the minute of recitation aside; never at launch,
   during a take or twice in a day; it returns whether it shows one, and each one shown is one of the three an install
@@ -627,6 +628,37 @@ asked again.
   `implementation("ai.quranlab:tajweedformer-compose:<version>")`. It works only with `ai.quranlab:tajweedformer`
   of exactly the same version (it is compiled against the core's internals), and its POM names that version, so
   the one line brings the right core; an app that names both gives both the same version.
+- **Sharing settings in your own settings screen (4.1.2).** Three ways, from least to most of your own:
+  - `SharingSettings(client)` (Compose) or `SharingSettingsView(activity, client)` (Views) as they are. Their switch
+    is the sheet design's, in the accent, and slides between on and off like a platform switch (at once when the
+    system turns animations off). While on screen, the rows follow every change of the state, a deletion included.
+  - `SharingSettings(client, switch = { checked, onCheckedChange -> Switch(checked, onCheckedChange) })`: the same
+    rows with your app's own switch (here Material 3's, which follows your `MaterialTheme`). Only the drawing is
+    yours: the row's words, its place, what on and off do (`onCheckedChange` is a tap on the row) and the whole row as
+    one switch for TalkBack stay the SDK's. `SharingStyle` has no switch colours: the accent is the style's, any other
+    look is your switch.
+  - Your own rows, with the SDK behind each one. The switch: `client.sharing.isOnFlow` (in Compose
+    `val on by client.sharing.isOnFlow.collectAsState()`) and `client.sharing.setOn(on)` (off ends the upload in
+    progress, which can take a moment: call it off the main thread; on while `isAvailable` is false is the error
+    `sharing_unavailable`). The other three open the SDK's own dialogs, so
+    your row never handles a deletion or the recovery code: `client.sharing.showWhatIsShared(activity)`,
+    `client.sharing.confirmDelete(activity)` (an optional callback runs once the outcome is on screen, not when the
+    learner cancels; `isOnFlow` turns false by itself after a deletion Quran Lab's server took) and
+    `client.sharing.showRecoveryCode(activity)` (nothing is shown before anything was shared). They take the
+    `SharingTheme` too, `SharingTheme.current` by default; from Java they are static methods of
+    `TajweedSharingAndroid`. Word the rows in the learner's language, and keep all four within reach: they are how a
+    learner stops sharing and deletes what they shared.
+
+    ```kotlin
+    val on by client.sharing.isOnFlow.collectAsState()
+    val activity = LocalContext.current as Activity
+    MySwitchRow("Share my recitations", on) { v ->
+        scope.launch(Dispatchers.IO) { runCatching { client.sharing.setOn(v) } }
+    }
+    MyRow("What is shared") { client.sharing.showWhatIsShared(activity) }
+    MyRow("Delete what I shared") { client.sharing.confirmDelete(activity) }
+    MyRow("Show my recovery code") { client.sharing.showRecoveryCode(activity) }
+    ```
 - **Recordings that do not cut speech.** A `listen` take records only between `listen()` and the end of the take.
   An app that pushes its own audio can also feed the sharing recording directly (`client.sharing.feed(samples,
   sampleRate)`) so that a recording keeps the half second before a take starts and the half second after it ends;
