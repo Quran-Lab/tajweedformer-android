@@ -76,6 +76,22 @@ class QuickStartDocTest : OpenChecked() {
         assertTrue("one file an assistant can read in one sitting: ${app.lines().size} lines", app.lines().size <= 150)
     }
 
+    /**
+     * The example built against the AAR as a file (`-PsdkAar`, the release gate) names every Maven dependency of the
+     * library itself: a file has no POM to bring them. 4.1.1's list lacked Play Integrity, and R8 failed the
+     * example's release build on the SDK's references to it.
+     */
+    @Test
+    fun theExampleOnTheAarFileNamesEveryDependencyOfTheLibrary() {
+        val maven = Regex("""^\s*(?:api|implementation)\("([\w.-]+:[\w.-]+:[\w.-]+)"\)""", RegexOption.MULTILINE)
+        val library = text("tajweedformer/build.gradle.kts").substringAfter("\ndependencies {").substringBefore("\n}")
+        val want = maven.findAll(library).map { it.groupValues[1] }.toSortedSet()
+        assertTrue("the library's dependencies were not read: $want", "com.google.android.play:integrity:1.4.0" in want && want.size >= 4)
+        val example = text("examples/quickstart/build.gradle.kts")
+        val onTheFile = example.substringAfter("implementation(files(sdkAar))").substringBefore("\n    }")
+        assertEquals("the example's -PsdkAar dependencies", want, maven.findAll(onTheFile).map { it.groupValues[1] }.toSortedSet())
+    }
+
     private companion object {
         const val QUICK_START = "examples/quickstart/src/main/kotlin/ai/quranlab/tajweedformer/example/QuickStart.kt"
     }

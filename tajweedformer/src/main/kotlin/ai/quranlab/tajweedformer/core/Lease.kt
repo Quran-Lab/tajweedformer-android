@@ -849,7 +849,7 @@ internal class LeaseClient(
     /** A certificate in force for at least [marginS] more seconds, attesting when there is none ([owedFor]: why). */
     fun ensureCert(marginS: Long = 300, owedFor: String = OWED_CERT): InstallCert {
         val now = clock() / 1000
-        cert?.takeIf { it.exp - now > marginS && identity.current() != null && sha256(identity.current()!!.spki).hex() == it.install }?.let { return it }
+        cert?.takeIf { it.exp - now > marginS && identity.current() != null && sha256(identity.current()!!.spki).hex() == it.install && ownKey(it) }?.let { return it }
         // 40.2 item 1: without `attest: "required"` one try, and a certificate without attestation stands in for a
         // transient failure of the platform's attestation (the lease is asked at once)
         val required = required()
@@ -858,6 +858,11 @@ internal class LeaseClient(
 
     /** 40.2 item 1: the config in force says `attest: "required"`. */
     private fun required(): Boolean = try { attestRequired() } catch (_: Exception) { true }
+
+    /** SDK 4.1.2: [c] was issued for this Client's key (18.4.3 `key`; one that names none is taken
+     *  as it is, the server's check holds). Another key's certificate on the same storage is attested again before the
+     *  first lease, not after the refusal `install_cert_invalid` (18.4.10). */
+    private fun ownKey(c: InstallCert): Boolean = c["key"]?.let { it == key.keyId } ?: true
 
     /** One try of the attestation that failed (40.2 item 2): its class, the failure the call ends with, a Retry-After,
      *  whether Quran Lab answered in it, and the platform's service that failed (`play`), for [Attest40.named]. */
@@ -2133,8 +2138,11 @@ internal class LeaseClient(
         var certInvalid = false
         var withoutUnattested = false
         while (true) {
-            if (cert == null || identity.current() == null) {
-                ensureCert(owedFor = if (certInvalid) OWED_CERT_INVALID else owedFor() ?: OWED_CERT)
+            // 50.2 item 5: a certificate of another key is one the server refuses (`install_cert_invalid`): attested first,
+            // as after that refusal, once
+            val otherKey = !attested && cert?.let { !ownKey(it) } == true
+            if (cert == null || identity.current() == null || otherKey) {
+                ensureCert(owedFor = if (certInvalid || otherKey) OWED_CERT_INVALID else owedFor() ?: OWED_CERT)
                 attested = true
             }
             // 40.2 items 1 and 4: an attestation owed and due (a 403's, a background try's, a judged one past its hold) is

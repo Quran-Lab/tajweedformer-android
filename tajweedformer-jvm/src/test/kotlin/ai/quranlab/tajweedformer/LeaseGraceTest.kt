@@ -37,8 +37,8 @@ import java.nio.file.Files
 
 /**
  * The grace when Quran Lab cannot be reached, through the
- * lease client and the REAL Core (the host build of the test release 4.0.0-c1 at quranlab-core c8377a2, the source of
- * release 4.1.0-c4), against a fake API on a clock the test moves (the server's time moves with the device's):
+ * lease client and the REAL Core (the host build of the test release 4.0.0-c1 at the commit native/core/CORE_VERSION
+ * names, the source of the release the AAR ships), against a fake API on a clock the test moves (the server's time moves with the device's):
  *
  * - grace.json's 40 outcomes: on a fresh install whose 24-hour lease expired two hours before, the fake gives the case's
  *   answers in order to the requests of their routes (token, attest, challenge, model-key; any other request is

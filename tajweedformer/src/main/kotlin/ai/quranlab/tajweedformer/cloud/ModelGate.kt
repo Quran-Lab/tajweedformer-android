@@ -39,9 +39,10 @@ internal object ModelGate {
 }
 
 /**
- * The refusal that stops a model, remembered on the device (`<storage>/cloud/refused.json`), so a launch without a
- * network after a refusal does not run the model (SPEC 15.3). [from] says where it came from: `api` (a config,
- * register, token or other API answer) or `cdn` (a model request).
+ * The refusal that stops a model, remembered on the device (SDK 4.1.2, contract 50.2: its key's,
+ * `<storage>/cloud/keys/<key id>/refused.json`), so a launch without a network after a refusal does not run the model
+ * (SPEC 15.3). [from] says where it came from: `api` (a config, register, token or other API answer) or `cdn` (a model
+ * request).
  *
  * - A refusal of the API holds until a later answer of the API accepts the key (a config, register or token answer
  *   that succeeds), which clears it.

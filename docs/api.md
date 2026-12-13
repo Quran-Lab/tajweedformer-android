@@ -174,7 +174,7 @@ public class TajweedClip
     public val durationMs: Long,
 public class TajweedReference
     public val isDownloaded: Boolean
-    public suspend fun fetch()
+    public suspend fun fetch(): Unit
     public fun units(surah: Int, ayah: Int): IntArray
     public fun words(surah: Int, ayah: Int): List<TajweedReferenceWord>
     public fun crossAyah(surah: Int, ayah: Int): TajweedReferenceCrossAyah
@@ -203,6 +203,7 @@ public class TajweedCalibration
 public class TajweedSharing
     public val isAvailable: Boolean
     public val isOn: Boolean
+    public val isOnFlow: StateFlow<Boolean>
     public fun setOn(on: Boolean)
     public fun ask(): Boolean
     public fun feed(samples: FloatArray, sampleRate: Int)
@@ -332,6 +333,12 @@ public class SharingSettingsView
     public fun refresh()
 ```
 
+```kotlin
+public fun TajweedSharing.showWhatIsShared(activity: Activity, theme: SharingTheme = SharingTheme.current)
+public fun TajweedSharing.confirmDelete(activity: Activity, theme: SharingTheme = SharingTheme.current, done: (() -> Unit)? = null)
+public fun TajweedSharing.showRecoveryCode(activity: Activity, theme: SharingTheme = SharingTheme.current)
+```
+
 ## Desktop JVM only
 
 ```kotlin
@@ -352,5 +359,5 @@ public class SharingStyle
     public val bodyFont: FontFamily?
     public val dark: Boolean?
 public fun SharingSheetHost(client: TajweedClient, style: SharingStyle = SharingStyle())
-public fun SharingSettings(client: TajweedClient, style: SharingStyle = SharingStyle())
+public fun SharingSettings(client: TajweedClient, style: SharingStyle = SharingStyle(), switch: (@Composable (checked: Boolean, onCheckedChange: (Boolean) -> Unit) -> Unit)? = null)
 ```

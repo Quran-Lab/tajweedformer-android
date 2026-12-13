@@ -66,6 +66,16 @@ internal class StubQlab : AutoCloseable {
 
     val key = "qlk_v1_testkey01_" + "A".repeat(22)
 
+    /** SDK 4.1.2: a second key of the same app (its development key), taken as [key] is. Its tokens
+     *  name it (`k`), and its config names [recommendedOther] when that is set. */
+    val otherKey = "qlk_v1_devkey02_" + "B".repeat(22)
+
+    /** The `recommended` entry of [otherKey]'s config; null: [recommended], as [key]'s. */
+    @Volatile var recommendedOther: Map<String, Any?>? = null
+
+    /** The key id a request's key header names ([key]'s when it names none of the two). */
+    fun keyIdOf(s: Seen): String = if (s.headers["x-qlab-key"] == otherKey) "devkey02" else "testkey01"
+
     // what the stub serves
     /** The portal's 2.0.1 change (platform client doc 7.1): incident reports may carry `message` and `detail`. Off, a
      *  2.0.0 server: such a body is a 400. */
@@ -296,13 +306,13 @@ internal class StubQlab : AutoCloseable {
     /** The error reports the stub accepted (their bodies), in order. */
     fun errorReports(): List<Map<String, Any?>> = seen("/v1/issues").mapNotNull { it.json }.filter { it["kind"] == "error" }
 
-    private fun needKey(s: Seen): Reply? = if (s.headers["x-qlab-key"] == key) null else Reply.error(401, "invalid_key")
+    private fun needKey(s: Seen): Reply? = if (s.headers["x-qlab-key"] == key || s.headers["x-qlab-key"] == otherKey) null else Reply.error(401, "invalid_key")
 
     private fun tokenOf(s: Seen): String? = s.headers["authorization"]?.removePrefix("Bearer ")?.takeIf { it.startsWith("qlt_v1.") }
 
     private fun needToken(s: Seen): Reply? {
         if (s.headers["x-qlab-key"] != null && s.headers["authorization"] != null) return Reply.error(400, "invalid_request")
-        val t = tokenOf(s) ?: return if (s.headers["x-qlab-key"] == key) null else Reply.error(401, "unauthorized")
+        val t = tokenOf(s) ?: return if (s.headers["x-qlab-key"] == key || s.headers["x-qlab-key"] == otherKey) null else Reply.error(401, "unauthorized")
         return if (t.endsWith(".revoked")) Reply.error(401, "invalid_token") else null
     }
 
@@ -316,8 +326,8 @@ internal class StubQlab : AutoCloseable {
         return Reply.json(400, mapOf("error" to "invalid_body", "message" to "json.$bad: unknown field"))
     }
 
-    internal fun token(attested: Boolean): String {
-        val payload = linkedMapOf<String, Any?>("app" to "android:org.example.recite", "att" to attested, "exp" to System.currentTimeMillis() / 1000 + 86_400, "k" to "testkey01")
+    internal fun token(attested: Boolean, keyId: String = "testkey01"): String {
+        val payload = linkedMapOf<String, Any?>("app" to "android:org.example.recite", "att" to attested, "exp" to System.currentTimeMillis() / 1000 + 86_400, "k" to keyId)
         if (attested) payload["via"] = "pi"
         val t = "qlt_v1." + Base64.getUrlEncoder().withoutPadding().encodeToString(Json.write(payload).toByteArray()) + ".sig${++tokenN}"
         if (attested) attestedTokens.add(t)
@@ -329,17 +339,18 @@ internal class StubQlab : AutoCloseable {
         needKey(s)?.let { return it }
         val o = s.json ?: return Reply.error(400, "invalid_json")
         closed(s, setOf("platform", "bundle_id", "challenge", "integrity_token", "team_id", "key_id", "attestation"))?.let { return it }
-        val it = o["integrity_token"] as? String ?: return Reply.json(200, mapOf("token" to token(false), "expires_in" to 86_400, "attested" to false))
+        val it = o["integrity_token"] as? String ?: return Reply.json(200, mapOf("token" to token(false, keyIdOf(s)), "expires_in" to 86_400, "attested" to false))
         if (o["platform"] != "android" || o["challenge"] == null) return Reply.error(400, "invalid_body")
         if (integrityRefuses) return Reply.error(401, "attestation_failed")
         val hash = Base64.getUrlEncoder().withoutPadding().encodeToString(sha256((o["challenge"] as String).toByteArray()))
         if (it != integrityToken(hash)) return Reply.error(401, "attestation_failed")
-        return Reply.json(200, mapOf("token" to token(true), "expires_in" to 86_400, "attested" to true))
+        return Reply.json(200, mapOf("token" to token(true, keyIdOf(s)), "expires_in" to 86_400, "attested" to true))
     }
 
-    private fun configBody(issuedAt: Long, pin: String? = null): Map<String, Any?> {
+    private fun configBody(issuedAt: Long, pin: String? = null, other: Boolean = false): Map<String, Any?> {
         val has = versions
         val pinned = pin != null && has != null && pin in has
+        val recommended = (if (other) recommendedOther else null) ?: recommended
         val b = linkedMapOf<String, Any?>("v" to 1, "app" to "android:org.example.recite", "channel" to "stable", "issued_at" to issuedAt,
             "expires_at" to issuedAt + expiresIn, "models" to emptyMap<String, Any?>(),
             "recommended" to (if (pinned) recommended?.plus(mapOf("version" to pin, "source" to "pin")) else recommended),
@@ -357,10 +368,12 @@ internal class StubQlab : AutoCloseable {
         if (tokenOf(s) == null && (s.q("platform") == null || s.q("bundle_id") == null)) return Reply.error(400, "invalid_query")
         val now = System.currentTimeMillis() / 1000
         val pin = s.q("model_version")
-        val content = Json.write(configBody(0, pin).filterKeys { it != "issued_at" && it != "expires_at" })
+        // 50.2: the config of the key the token names
+        val other = tokenOf(s)?.let { ai.quranlab.tajweedformer.KeyBuilds.tokenKey(it) } == "devkey02"
+        val content = Json.write(configBody(0, pin, other).filterKeys { it != "issued_at" && it != "expires_at" })
         val etag = "\"" + sha256(content.toByteArray()).copyOf(16).hex() + "\""
         if (s.headers["if-none-match"] == etag) return Reply(304)
-        val body = Json.write(configBody(now, pin)).toByteArray()
+        val body = Json.write(configBody(now, pin, other)).toByteArray()
         val sig = Signature.getInstance("Ed25519").apply { initSign(ed.private); update(body) }.sign()
         val sent = if (tamper) body.copyOf().also { it[it.size - 2] = '0'.code.toByte() } else body
         return Reply(200, sent, mapOf("content-type" to "application/json", "x-qlab-signature" to "ed25519=" + Base64.getUrlEncoder().withoutPadding().encodeToString(sig),

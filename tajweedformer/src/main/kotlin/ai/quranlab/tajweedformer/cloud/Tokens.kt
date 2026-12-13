@@ -22,11 +22,11 @@ internal class IntegrityFailure(val code: String?, val timedOut: Boolean = false
     Exception("Play Integrity: ${code ?: if (timedOut) "no answer in time" else "failed"}", cause)
 
 /**
- * The app token: cached on disk (`<storage>/cloud/token.json`), renewed when under an hour is left
- * or on 401 `invalid_token`. An attested token (Play Integrity, `via: pi`) is asked for only when
- * [token] is called with `attested = true` (recitation sharing, model requests) and the signed config gives the
- * Cloud project number ([projectNumber]); without the number Play is never asked. A refusal pauses attestation for
- * this launch and the SDK continues unattested.
+ * The app token: cached on disk (SDK 4.1.2, contract 50.2 item 1: its key's, `<storage>/cloud/keys/<key id>/token.json`;
+ * a stored token that names another key is never sent), renewed when under an hour is left or on 401 `invalid_token`.
+ * An attested token (Play Integrity, `via: pi`) is asked for only when [token] is called with `attested = true`
+ * (recitation sharing, model requests) and the signed config gives the Cloud project number ([projectNumber]); without
+ * the number Play is never asked. A refusal pauses attestation for this launch and the SDK continues unattested.
  */
 internal class TokenProvider(
     private val api: QuranLabApi,
@@ -52,7 +52,8 @@ internal class TokenProvider(
     init {
         cached = try {
             val t = file.readText().trim()
-            if (t.isNotEmpty()) AppToken.parse(t) else null
+            // 50.2 item 1: one that names another key is not this key's (one that names no key is kept, as before)
+            if (t.isNotEmpty() && ai.quranlab.tajweedformer.KeyBuilds.tokenUse(key.keyId, t)) AppToken.parse(t) else null
         } catch (_: Exception) {
             null
         }

@@ -640,9 +640,11 @@ public class TajweedClient internal constructor(
         }, CORE_TICK_MS, CORE_TICK_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
     }
 
-    private val currentFile: File get() = File(modelsDir, "current.json")
+    /** SDK 4.1.2: this key's current-build record, `models/current.<key id>.json`. Another key's
+     *  record on the same storage is never opened, trialled against, re-leased or kept as this Client's build in use. */
+    private val currentFile: File get() = KeyBuilds.currentFile(modelsDir, cloud.keyTag)
 
-    /** The build last opened or downloaded on this device, or null. */
+    /** The build this key last opened or downloaded on this device, or null. */
     private fun current(): Target? = try { AtomicFiles.readText(currentFile)?.let { Target.of(Json.parse(it) as Map<*, *>) } } catch (_: Exception) { null }
 
     /**
@@ -657,7 +659,7 @@ public class TajweedClient internal constructor(
             o.write(Json.write(Target(t.modelId, t.repo, m.build, m.version, t.folder, m.encryption?.keyId).json()).toByteArray())
             o.fd.sync()
         }
-        AtomicFiles.replace(tmp, currentFile, "current.json")
+        AtomicFiles.replace(tmp, currentFile, "the current-build record")
         current()?.build == m.build
     } catch (_: Exception) {
         false
@@ -1476,8 +1478,9 @@ public class TajweedClient internal constructor(
      * config names the current build, or nothing of a current build opens, so the named build is the install's first).
      */
     private fun heldBuild(t: Target, version: String?): Target? {
+        // 50.2 item 3: this key's own build in use only (none: the build the config names is this key's first install)
         val cur = current() ?: return null
-        if (cur.build == t.build || (version != null && cur.version != version)) return null
+        if (KeyBuilds.open(cur.build, t.build) != KeyBuilds.IN_USE_UPDATE || (version != null && cur.version != version)) return null
         return cur.takeIf { openContext(it) != null }
     }
 
@@ -1503,8 +1506,9 @@ public class TajweedClient internal constructor(
         return (listOf(firstContext(m)) + m.contexts).distinct().firstOrNull { whole(it) }
     }
 
-    /** SDK 4.1.0: `models/update.json` ([UpdateRecord]), inside `models/`, so a stop and [removeModels] take it away. */
-    private val updateFile: File get() = File(modelsDir, "update.json")
+    /** SDK 4.1.0: the update record ([UpdateRecord]), inside `models/`, so a stop and [removeModels] take it away. SDK 4.1.2
+     * : this key's, `models/update.<key id>.json`, as its build in use is. */
+    private val updateFile: File get() = KeyBuilds.updateFile(modelsDir, cloud.keyTag)
 
     private fun updateRecord(): UpdateRecord? = UpdateRecord.read(updateFile)
 
@@ -2091,8 +2095,11 @@ public class TajweedClient internal constructor(
                 failedCode = code, failedDay = java.time.Instant.ofEpochMilli(now).toString().take(10), reportedAtMs = if (send) now else r.reportedAtMs))
         }
         settle(OwedDownload.UPDATE, null, job = true)
-        if (current()?.build != t.build) try { platform.deleteTree(dir(t)) } catch (_: Exception) {}
-        try { leases?.keepOnly(setOfNotNull(current()?.build)) } catch (_: Exception) {}
+        // 50.2 item 4: the refused build's folder and kept lease stay while another key's record names it (this key's
+        // refused record does not count)
+        val kept = KeyBuilds.kept(modelsDir, current()?.build, except = updateFile)
+        if (t.build !in kept) try { platform.deleteTree(dir(t)) } catch (_: Exception) {}
+        try { leases?.keepOnly(kept) } catch (_: Exception) {}
         if (send) try { cloud.report("update_failed", code, e, revision = t.build) } catch (_: Exception) {}
     }
 
@@ -2198,10 +2205,12 @@ public class TajweedClient internal constructor(
         return m
     }
 
-    /** The build folders of [t]'s model but [t]'s own and [keep]'s go (the build current.json names is [t]). */
+    /** The build folders of [t]'s model but [t]'s own and [keep]'s go (this key's record names [t]). SDK 4.1.2 (contract
+     *  50.2 item 4): never one that another key's record names, or another key's update ([KeyBuilds.kept]). */
     private fun dropOtherBuilds(t: Target, keep: String?) {
         try {
-            dir(t).parentFile?.listFiles { f -> f.isDirectory && f != dir(t) && (keep == null || f.name != safe(keep)) }?.forEach { platform.deleteTree(it) }
+            val kept = KeyBuilds.kept(modelsDir, t.build, keep).map { safe(it) }.toSet()
+            dir(t).parentFile?.listFiles { f -> f.isDirectory && f != dir(t) && f.name !in kept }?.forEach { platform.deleteTree(it) }
         } catch (_: Exception) {
         }
     }
@@ -2218,12 +2227,14 @@ public class TajweedClient internal constructor(
         if (!writeCurrent(t, m)) throw UpdateOutcomes.NotNow("storage", java.io.IOException("current.json could not be written or confirmed"))
         trialNow?.switched = true
         dropOtherBuilds(t, null)
-        if (before != null && before.build != t.build) try { platform.deleteTree(dir(before)) } catch (_: Exception) {}
+        // 50.2 item 4: the build this key used before stays while another key's record names it
+        if (before != null && before.build != t.build && before.build !in KeyBuilds.kept(modelsDir)) try { platform.deleteTree(dir(before)) } catch (_: Exception) {}
         try { updateFile.delete() } catch (_: Exception) {}
         settle(OwedDownload.UPDATE, null, job = true)
         // lease.json names the new build from the switch on (the trial left it the old build's)
         try { leases?.adopt(m.build) } catch (_: Exception) {}
-        try { leases?.keepOnly(setOf(m.build)) } catch (_: Exception) {}
+        // 50.2 item 4: the kept leases of every build a key's record names stay
+        try { leases?.keepOnly(KeyBuilds.kept(modelsDir, m.build)) } catch (_: Exception) {}
         cloud.reportModel = m.version to m.build
     }
 

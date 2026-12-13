@@ -4,6 +4,9 @@ import ai.quranlab.tajweedformer.Json
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * The consent state of recitation sharing, the same in every SDK. SDK 4.0 asks as SHARE_ASK_40 (section 20) says,
@@ -37,7 +40,20 @@ internal class ConsentState internal constructor(private val file: File, private
         UPDATE,
     }
 
-    var consent = Consent.UNKNOWN; private set
+    /** [granted] as it changes: set by [consent]'s setter, in the same synchronized step as the change (SDK 4.1.2). */
+    private val grantedNow = MutableStateFlow(false)
+
+    /**
+     * [granted] as a flow (SDK 4.1.2): its value is always [granted], and it changes with every change of [consent],
+     * whoever makes it (the sheet's answer, the settings switch, a deletion, the ask's own decisions, the file read).
+     */
+    val grantedFlow: StateFlow<Boolean> = grantedNow.asStateFlow()
+
+    var consent = Consent.UNKNOWN
+        private set(value) {
+            field = value
+            grantedNow.value = value == Consent.GRANTED
+        }
     var asks = 0; private set
     var lastAskSession = 0; private set
     var sessions = 0; private set

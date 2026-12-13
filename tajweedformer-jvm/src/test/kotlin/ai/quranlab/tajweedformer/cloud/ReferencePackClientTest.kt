@@ -61,7 +61,7 @@ class ReferencePackClientTest : ai.quranlab.tajweedformer.OpenChecked() {
             }
             c.close(); clients.remove(c)
             kit.stub.extra = mapOf("reference" to spec("11".repeat(32)))
-            File(kit.storage, "cloud/config.at").takeIf { it.isFile }?.writeText((System.currentTimeMillis() - 301_000L).toString())
+            kit.staleConfig()
             val c2 = client()
             c2.model().use { m ->
                 val e = failure { m.reference!!.crossAyah(1, 1) }
@@ -82,7 +82,7 @@ class ReferencePackClientTest : ai.quranlab.tajweedformer.OpenChecked() {
             File(kit.storage, "reference/hafs/${"ee".repeat(32)}/expected_tj3.zfx").apply { parentFile.mkdirs(); writeBytes(table) }
             for (named in listOf(spec("11".repeat(32)), null)) {
                 kit.stub.extra = if (named != null) mapOf("reference" to named) else emptyMap()
-                File(kit.storage, "cloud/config.at").takeIf { it.isFile }?.writeText((System.currentTimeMillis() - 301_000L).toString())
+                kit.staleConfig()
                 val c = client()
                 c.model().use { m ->
                     val r = m.reference!!

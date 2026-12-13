@@ -98,7 +98,6 @@ internal class TwoContextKit : AutoCloseable {
         stub.inference = null
         stub.recommended = mapOf("model" to ServedModel.REPO, "model_id" to "v4.0", "folder" to ServedModel.FOLDER, "revision" to served.build,
             "version" to manifest.version, "key_id" to manifest.encryption!!.keyId, "source" to "cdn")
-        val keyId = QuranLabKey.parse(stub.key)!!.keyId
         stub.overrides["/v1/attest/challenge"] = { n, _ ->
             StubQlab.Reply.json(200, mapOf("challenge" to "c1.${now() + 300}.${"A".repeat(21)}${'A' + (n % 26)}.${"B".repeat(22)}", "expires_in" to 300))
         }
@@ -109,7 +108,9 @@ internal class TwoContextKit : AutoCloseable {
                 val sk = unb64u(b["install_sign_key"] as String)
                 // the stand-in judges the evidence: Play's token or a chain makes [attestAtt], nothing makes `att none`
                 val att = if (b.containsKey("integrity_token") || b.containsKey("key_attestation")) attestAtt else "none"
-                StubQlab.Reply.json(200, mapOf("token" to stub.token(att != "none"), "expires_in" to 86_400, "attested" to (att != "none"),
+                // the token and the certificate name the key that asked (18.4.3; contract 50.2 item 5)
+                val keyId = stub.keyIdOf(q)
+                StubQlab.Reply.json(200, mapOf("token" to stub.token(att != "none", keyId), "expires_in" to 86_400, "attested" to (att != "none"),
                     "install_cert" to ProtectedKit.cert("android:${stub.appId}", "android", keyId, hex(sha256(ik)), hex(sha256(sk)), att = att,
                         hw = 0, iat = now(), exp = now() + 30L * 86_400, recheck = 0)))
             }
@@ -191,7 +192,7 @@ internal class TwoContextKit : AutoCloseable {
      */
     fun client(engine: ai.quranlab.tajweedformer.TajweedEngineFactory = CountingEngines(), soc: String? = null,
                downloads: BackgroundDownloads? = null, appVersion: String = "3.1", appBuild: String? = null,
-               autoLaunch: Boolean = false, apiHosts: List<String> = listOf(api)): TajweedClient {
+               autoLaunch: Boolean = false, apiHosts: List<String> = listOf(api), key: String = stub.key): TajweedClient {
         // [apiHosts]: the `api` role's hosts (28.1's names), every one answered by the stand-in
         val ep = Endpoints.mapped(apiHosts, listOf(cdn), apiHosts.associateWith { stub.base } + mapOf(cdn to served.url))
         val play = IntegrityProvider { h, n -> playFails?.let { throw IntegrityFailure(it) } ?: stub.play(h, n) }
@@ -200,7 +201,7 @@ internal class TwoContextKit : AutoCloseable {
             network = network, soc = soc, downloads = downloads,
             dispatch = { s -> DispatchLibrary.Resolution(DispatchLibrary.Folder(temp(), "libedgetpu_litert.so", "lib:test:$s", false), null) },
             coreClock = bootMs?.let { b -> ({ System.currentTimeMillis() }) to { b() } }, lifecycle = lifecycle)
-        return TajweedClient(stub.key, TajweedClientOptions(), platform, autoLaunch = autoLaunch)
+        return TajweedClient(key, TajweedClientOptions(), platform, autoLaunch = autoLaunch)
     }
 
     /**
@@ -228,7 +229,13 @@ internal class TwoContextKit : AutoCloseable {
         stub.recommended = stub.recommended!! + mapOf("revision" to build)
         // the offer comes in a later session: the config the device holds is older than 300 s, so the next process asks
         // again (28.11 item 5: within 300 s of the last config a new process asks none)
-        File(storage, "cloud/config.at").takeIf { it.isFile }?.writeText((System.currentTimeMillis() - 301_000L).toString())
+        staleConfig()
+    }
+
+    /** [key]'s config on the device was answered more than 300 s ago (its own fresh stamp, contract 50.2 item 2). */
+    fun staleConfig(key: String = stub.key) {
+        File(ai.quranlab.tajweedformer.KeyBuilds.dir(storage, ai.quranlab.tajweedformer.KeyBuilds.tagOf(key)), "config.at").takeIf { it.isFile }
+            ?.writeText((System.currentTimeMillis() - 301_000L).toString())
     }
 
     /** The paths of the build asked for, in order. */

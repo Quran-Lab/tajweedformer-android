@@ -2,7 +2,10 @@ package ai.quranlab.tajweedformer.compose
 
 import ai.quranlab.tajweedformer.SharingTheme
 import ai.quranlab.tajweedformer.sharing.ConsentState
+import ai.quranlab.tajweedformer.sharing.SharingCopy
+import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -52,6 +55,32 @@ class SheetPicturesTest : SheetTestBase() {
         draw("17_en_narrow_320_largest", Case("en", screen = Screens.NARROW, fontScale = 2f))
         draw("18_en_wide_card", Case("en", screen = Screens.TABLET))
         draw("19_ar_wide_card_dark", Case("ar", screen = Screens.TABLET, dark = true))
+    }
+
+    /**
+     * The settings rows (4.1.2), Compose: the design's switch off and on, English light and Arabic dark, and the app's
+     * own switch (Material 3's under an app theme) in its place.
+     */
+    @Test fun settingsRows() {
+        fun rows(name: String, lang: String, dark: Boolean, on: Boolean, appSwitch: Boolean = false) {
+            use(Case(lang, dark = dark))
+            val c = SharingCopy.forLanguage(lang)
+            val picture = shoot(screen(dark) {
+                androidx.compose.material3.MaterialTheme(colorScheme = androidx.compose.material3.lightColorScheme(primary = Color(0xFF6A1B9A))) {
+                    androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.padding(top = Screens.STATUS_BAR.dp)) {
+                        SettingsRows(c, SharingStyle(), on, onToggle = {}, onWhat = {}, onDelete = {}, onCode = {},
+                            switch = if (appSwitch) { checked, change -> androidx.compose.material3.Switch(checked, change) } else null)
+                    }
+                }
+            })
+            assertEquals(Screens.PHONE.screenWidth, picture.width)
+            Pictures.write("compose_$name", picture)
+        }
+        rows("30_settings_en_light_off", "en", dark = false, on = false)
+        rows("31_settings_en_light_on", "en", dark = false, on = true)
+        rows("32_settings_ar_dark_on", "ar", dark = true, on = true)
+        rows("33_settings_en_app_switch_on", "en", dark = false, on = true, appSwitch = true)
+        rows("34_settings_ar_app_switch_off", "ar", dark = false, on = false, appSwitch = true)
     }
 
     /**

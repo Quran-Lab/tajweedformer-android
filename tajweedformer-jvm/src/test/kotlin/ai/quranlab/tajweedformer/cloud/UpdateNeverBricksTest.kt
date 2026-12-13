@@ -66,8 +66,8 @@ class UpdateNeverBricksTest : ai.quranlab.tajweedformer.OpenChecked() {
     private fun client(engine: TajweedEngineFactory = CountingEngines()): TajweedClient = kit.client(engine).also { clients += it }
 
     private val models: File get() = File(kit.storage, "models")
-    private fun current(): String? = try { (Json.parse(File(models, "current.json").readText()) as Map<*, *>)["build"] as String } catch (_: Exception) { null }
-    private fun update(): UpdateRecord? = UpdateRecord.read(File(models, "update.json"))
+    private fun current(): String? = try { (Json.parse(File(models, "current.testkey01.json").readText()) as Map<*, *>)["build"] as String } catch (_: Exception) { null }
+    private fun update(): UpdateRecord? = UpdateRecord.read(File(models, "update.testkey01.json"))
     private fun leased(): String? = try { (Json.parse(File(kit.storage, "core/lease.json").readText()) as Map<*, *>)["build"] as String } catch (_: Exception) { null }
     private fun leasesOf(build: String): Int = kit.stub.seen("/v1/model-key").count { it.json?.get("build") == build }
     private fun folder(build: String): File = File(File(models, "v4.0"), build)
@@ -112,7 +112,7 @@ class UpdateNeverBricksTest : ai.quranlab.tajweedformer.OpenChecked() {
             assertEquals(b2, current())
             assertEquals(b2, leased())
             assertFalse("the old build's folder goes once the new one opened", folder(b1).exists())
-            assertFalse("the update's record goes", File(models, "update.json").exists())
+            assertFalse("the update's record goes", File(models, "update.testkey01.json").exists())
             m2.close()
             // and it opens as the install's build from then on, with no new lease
             c.model().use { assertEquals(b2, it.build) }
@@ -174,7 +174,7 @@ class UpdateNeverBricksTest : ai.quranlab.tajweedformer.OpenChecked() {
             clients.remove(c)
             val leases = leasesOf(b2)
             // contract 44.4: one death counted already, and the process killed again in the trial's open (its sentinel set)
-            UpdateRecord.write(File(models, "update.json"), update()!!.copy(sentinel = "open", deaths = 1))
+            UpdateRecord.write(File(models, "update.testkey01.json"), update()!!.copy(sentinel = "open", deaths = 1))
             c = client()
             c.model().use { assertEquals("a kill mid-update leaves the old build working", b1, it.build) }
             assertEquals(b1, current())
@@ -241,7 +241,7 @@ class UpdateNeverBricksTest : ai.quranlab.tajweedformer.OpenChecked() {
 
     // ------------------------------------------------------------------ the trial and the update's lease
 
-    private fun record(): Map<*, *>? = try { Json.parse(File(models, "update.json").readText()) as Map<*, *> } catch (_: Exception) { null }
+    private fun record(): Map<*, *>? = try { Json.parse(File(models, "update.testkey01.json").readText()) as Map<*, *> } catch (_: Exception) { null }
 
     /** The update downloaded, then (SDK 4.1.0) its lease taken in the background, at most 20 s more. */
     private fun awaitPrepared(build: String) {
@@ -345,7 +345,7 @@ class UpdateNeverBricksTest : ai.quranlab.tajweedformer.OpenChecked() {
             val engine = Failing({ bad }) { IllegalStateException("not opened") }
             val (b1, b2, c) = offered(engine)
             bad = b2
-            assertTrue(File(models, "update.json.tmp").mkdirs())
+            assertTrue(File(models, "update.testkey01.json.tmp").mkdirs())
             c.model().use { assertEquals(b1, it.build) }
             assertEquals("not tried", 0, engine.opens.get())
             assertTrue(record()?.get("refused") != true)
@@ -554,7 +554,7 @@ class UpdateNeverBricksTest : ai.quranlab.tajweedformer.OpenChecked() {
             var (b1, b2, c) = offered(engine)
             c.close(); clients.remove(c)
             // killed in the warm chunk
-            UpdateRecord.write(File(models, "update.json"), update()!!.copy(sentinel = "warm"))
+            UpdateRecord.write(File(models, "update.testkey01.json"), update()!!.copy(sentinel = "warm"))
             val t0 = System.currentTimeMillis()
             c = client(engine)
             c.model().use { assertEquals(b1, it.build) }
@@ -564,7 +564,7 @@ class UpdateNeverBricksTest : ai.quranlab.tajweedformer.OpenChecked() {
             assertEquals("not tried while held", 0, engine.opens.get())
             assertEquals(0, updateIssues(c).size)
             // the hold over: a trial that meets no memory is not now, and the count stays
-            UpdateRecord.write(File(models, "update.json"), u.copy(holdUntilMs = 0))
+            UpdateRecord.write(File(models, "update.testkey01.json"), u.copy(holdUntilMs = 0))
             bad = b2
             c.model().use { assertEquals(b1, it.build) }
             assertEquals(1, engine.opens.get())
@@ -572,7 +572,7 @@ class UpdateNeverBricksTest : ai.quranlab.tajweedformer.OpenChecked() {
             assertEquals("the count outlives a not-now: $u", 1, u.deaths)
             c.close(); clients.remove(c)
             // killed again, in the open this time
-            UpdateRecord.write(File(models, "update.json"), u.copy(sentinel = "open", holdUntilMs = 0))
+            UpdateRecord.write(File(models, "update.testkey01.json"), u.copy(sentinel = "open", holdUntilMs = 0))
             c = client(engine)
             c.model().use { assertEquals(b1, it.build) }
             assertTrue("failed at the second death: ${update()}", update()!!.refused)
@@ -587,7 +587,7 @@ class UpdateNeverBricksTest : ai.quranlab.tajweedformer.OpenChecked() {
         withTimeout(120_000) {
             var (b1, _, c) = offered()
             c.close(); clients.remove(c)
-            UpdateRecord.write(File(models, "update.json"), update()!!.copy(window = true, prepared = false))
+            UpdateRecord.write(File(models, "update.testkey01.json"), update()!!.copy(window = true, prepared = false))
             val asked = leasesOf(b1)
             val t0 = System.currentTimeMillis()
             c = client()
@@ -780,7 +780,7 @@ class UpdateNeverBricksTest : ai.quranlab.tajweedformer.OpenChecked() {
     fun aHoldTooFarAheadEndsAtOnce() = runBlocking {
         withTimeout(120_000) {
             val (_, b2, c) = offered()
-            UpdateRecord.write(File(models, "update.json"), update()!!.copy(holdUntilMs = System.currentTimeMillis() + 10L * 86_400_000))
+            UpdateRecord.write(File(models, "update.testkey01.json"), update()!!.copy(holdUntilMs = System.currentTimeMillis() + 10L * 86_400_000))
             c.model().use { assertEquals("the trial ran: the hold ended", b2, it.build) }
         }
     }
@@ -792,7 +792,7 @@ class UpdateNeverBricksTest : ai.quranlab.tajweedformer.OpenChecked() {
     fun aSwitchThatCannotWriteItsRecordPrunesNothing() = runBlocking {
         withTimeout(120_000) {
             val (b1, _, c) = offered()
-            val cur = File(models, "current.json")
+            val cur = File(models, "current.testkey01.json")
             assertTrue(cur.setReadOnly())
             try {
                 val m = c.model()
@@ -935,7 +935,7 @@ class UpdateNeverBricksTest : ai.quranlab.tajweedformer.OpenChecked() {
         withTimeout(120_000) {
             val (_, b2, c) = offered()
             val asked = leasesOf(b2)
-            UpdateRecord.write(File(models, "update.json"), update()!!.copy(prepared = false))
+            UpdateRecord.write(File(models, "update.testkey01.json"), update()!!.copy(prepared = false))
             c.model().close()
             awaitPrepared(b2)
             assertEquals("no request: its kept lease went in", asked, leasesOf(b2))
@@ -1088,7 +1088,7 @@ class UpdateNeverBricksTest : ai.quranlab.tajweedformer.OpenChecked() {
             awaitPrepared(b2)
             c.close(); clients.remove(c)
             // the update is not tried at the opens below (held an hour)
-            UpdateRecord.write(File(models, "update.json"), update()!!.copy(prepared = false, holdUntilMs = System.currentTimeMillis() + 3_600_000L))
+            UpdateRecord.write(File(models, "update.testkey01.json"), update()!!.copy(prepared = false, holdUntilMs = System.currentTimeMillis() + 3_600_000L))
             val c2 = client()
             val l = c2.leases!!
             assertTrue(l.acceptKept(b2, File(folder(b2), "manifest.json").readBytes()))
@@ -1155,7 +1155,7 @@ class UpdateNeverBricksTest : ai.quranlab.tajweedformer.OpenChecked() {
         withTimeout(120_000) {
             var (b1, _, c) = offered()
             c.close(); clients.remove(c)
-            UpdateRecord.write(File(models, "update.json"), update()!!.copy(window = true, prepared = false))
+            UpdateRecord.write(File(models, "update.testkey01.json"), update()!!.copy(window = true, prepared = false))
             val lf = File(kit.storage, "core/lease.json")
             @Suppress("UNCHECKED_CAST") val rec = Json.parse(lf.readText()) as Map<String, Any?>
             val next = System.currentTimeMillis() + 3_600_000L
@@ -1184,7 +1184,7 @@ class UpdateNeverBricksTest : ai.quranlab.tajweedformer.OpenChecked() {
             val kept = File(kit.storage, "core/kept/$b2.json")
             kept.delete()
             kept.mkdirs()
-            UpdateRecord.write(File(models, "update.json"), update()!!.copy(prepared = false))
+            UpdateRecord.write(File(models, "update.testkey01.json"), update()!!.copy(prepared = false))
             val asked = leasesOf(b2)
             val c2 = client()
             for (i in 0 until 4) {
@@ -1595,7 +1595,7 @@ class UpdateNeverBricksTest : ai.quranlab.tajweedformer.OpenChecked() {
             val kept = File(kit.storage, "core/kept/$b2.json")
             kept.delete()
             kept.mkdirs()
-            UpdateRecord.write(File(models, "update.json"), update()!!.copy(prepared = false))
+            UpdateRecord.write(File(models, "update.testkey01.json"), update()!!.copy(prepared = false))
             val asked = leasesOf(b2)
             val w = client()
             w.byWork = true
@@ -1604,7 +1604,7 @@ class UpdateNeverBricksTest : ai.quranlab.tajweedformer.OpenChecked() {
             while (leasesOf(b2) < asked + 1 && System.currentTimeMillis() < until) Thread.sleep(50)
             Thread.sleep(500)
             // the wait reached only the process's memory (its record could not be written either)
-            UpdateRecord.write(File(models, "update.json"), update()!!.copy(leaseFails = 0, leaseRetryAtMs = 0, holdUntilMs = 0))
+            UpdateRecord.write(File(models, "update.testkey01.json"), update()!!.copy(leaseFails = 0, leaseRetryAtMs = 0, holdUntilMs = 0))
             val app = client()
             clients.remove(w)
             for (i in 0 until 3) {

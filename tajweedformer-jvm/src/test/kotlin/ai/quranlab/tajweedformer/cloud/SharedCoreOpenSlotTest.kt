@@ -104,8 +104,12 @@ class SharedCoreOpenSlotTest : ai.quranlab.tajweedformer.OpenChecked() {
             val b = m.folder.protected!!
             // a file of the build that every context reads, its device form gone and its CDN form back
             val e = b.manifest.files.first { it.encoding == ModelManifest.Encoding.QLE1 && it.context == "*" && b.installed(it) }
-            val cdn = File(Files.createTempDirectory("tj-notnow-").toFile(), "cdn.qle")
-            File(kit!!.served.root, e.path).copyTo(cdn)
+            // the CDN form where the SDK keeps it and the Core reads it at install: the build's cdn/ folder, by its decoded
+            // path (Downloader.local; the Core's CDN root, ProtectedBuild.roots). A copy elsewhere is never read: the
+            // install after the close then found no CDN form (qlc_install: storage), on every platform
+            val cdn = File(b.cdnDir, e.localPath)
+            cdn.parentFile.mkdirs()
+            File(kit!!.served.root, e.path).copyTo(cdn, overwrite = true)
             assertTrue(File(b.deviceDir, e.localPath).delete())
             try {
                 b.install(listOf(e), { true }, { cdn })
@@ -116,7 +120,7 @@ class SharedCoreOpenSlotTest : ai.quranlab.tajweedformer.OpenChecked() {
             m.close()
             b.install(listOf(e), { true }, { cdn })
             assertTrue(b.installed(e))
-            cdn.parentFile.deleteRecursively()
+            assertFalse("the CDN form is deleted once its device form is in place", cdn.isFile)
         }
     }
 
