@@ -28,6 +28,10 @@ import android.widget.ScrollView
 import android.widget.TextView
 import java.util.concurrent.Executors
 import kotlin.math.min
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 /**
  * The look of the SDK's sharing sheets (consent, thanks, settings and their dialogs; Views toolkit; the
@@ -416,10 +420,39 @@ internal object SharingCards {
 }
 
 /**
+ * The settings switch's taps (SDK 4.1.2), for both toolkits' settings rows: run in the order they came, off the main
+ * thread (turning sharing off ends the upload in progress, which can take up to three seconds), one at a time. While
+ * taps wait, the rows draw the learner's last tap and leave the state's changes aside; once none waits they draw the
+ * state again ([Sharing.isOnFlow]).
+ */
+internal object SettingsTaps {
+    private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "quranlab-sharing-switch").apply { isDaemon = true } }
+    private val main = Handler(Looper.getMainLooper())
+
+    /** [sharing]'s switch to [on]; [done] runs on the main thread afterwards, whatever came of it. */
+    fun setOn(sharing: Sharing, on: Boolean, done: () -> Unit) {
+        io.execute {
+            try {
+                sharing.setOn(on)
+            } catch (_: Exception) {
+                // the state says what is in force; the rows draw it again after [done]
+            } finally {
+                main.post(done)
+            }
+        }
+    }
+}
+
+/**
  * The settings rows, ready to place in an app's settings screen: "Share my recitations" (a switch:
  * off ends the upload in progress and deletes the unsent queue, whatever words the learner agreed to), "What is
  * shared", "Delete what I shared", and the recovery code (once something was shared). Deletion and the code open the
- * SDK's own dialogs, after the learner confirms. Since 3.1.1 in the colours and type of the sharing sheet.
+ * SDK's own dialogs, after the learner confirms. Since 3.1.1 in the colours and type of the sharing sheet. Since 4.1.2
+ * the switch slides between on and off, and while the rows are on screen they follow every change of the state
+ * (`client.sharing.isOnFlow`), such as a deletion from the app's own row; [refresh] is no longer needed for that.
+ *
+ * An app that draws its own rows instead uses `client.sharing.isOnFlow` and `setOn` for the switch and
+ * `showWhatIsShared`, `confirmDelete` and `showRecoveryCode` for the other three.
  *
  * ```
  * settingsLayout.addView(SharingSettingsView(activity, client))
@@ -433,6 +466,10 @@ public class SharingSettingsView @JvmOverloads constructor(
     private val sharing: Sharing = client.cloud.sharing
     private val toggle: SheetSwitch
 
+    /** Taps of the switch not yet run ([SettingsTaps]). */
+    private var pending = 0
+    private var watch: Job? = null
+
     init {
         orientation = VERTICAL
         val c = sharing.copy
@@ -440,7 +477,13 @@ public class SharingSettingsView @JvmOverloads constructor(
         // left to right always: the rows mirror themselves in a right to left deck (SheetKit)
         layoutDirection = View.LAYOUT_DIRECTION_LTR
         val type = SheetDesign.body(k.look.script).scaled(k.look.bodyScale)
-        val (switchRow, sw) = k.switchRow(c["settings.toggle"], type, 8f) { on -> Executors.newSingleThreadExecutor().execute { sharing.setOn(on) } }
+        val (switchRow, sw) = k.switchRow(c["settings.toggle"], type, 8f) { on ->
+            pending++
+            SettingsTaps.setOn(sharing, on) {
+                pending--
+                if (pending == 0) refresh()
+            }
+        }
         toggle = sw
         toggle.set(sharing.isOn, notify = false)
         switchRow.minimumHeight = k.dp(SheetDesign.SETTINGS_ROW)
@@ -448,6 +491,21 @@ public class SharingSettingsView @JvmOverloads constructor(
         addView(rowText(k, type, c["settings.what"]) { SharingDialogs.whatIsShared(activity, sharing, theme) }, rowParams())
         addView(rowText(k, type, c["settings.delete"]) { SharingDialogs.confirmDelete(activity, sharing, theme) { refresh() } }, rowParams())
         addView(rowText(k, type, c["recovery.reveal"]) { SharingDialogs.showRecoveryCode(activity, sharing, theme) }, rowParams())
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // the state as it is now, then every change of it while the rows are on screen
+        watch?.cancel()
+        watch = CoroutineScope(Dispatchers.Main.immediate).launch {
+            sharing.isOnFlow.collect { on -> if (pending == 0) toggle.set(on, notify = false) }
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        watch?.cancel()
+        watch = null
+        super.onDetachedFromWindow()
     }
 
     private fun rowParams() = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -462,6 +520,6 @@ public class SharingSettingsView @JvmOverloads constructor(
         setOnClickListener { click() }
     }
 
-    /** Re-reads the state (after the app changed it). */
+    /** Re-reads the state. Since 4.1.2 the rows follow the state by themselves while they are on screen. */
     public fun refresh() { toggle.set(sharing.isOn, notify = false) }
 }

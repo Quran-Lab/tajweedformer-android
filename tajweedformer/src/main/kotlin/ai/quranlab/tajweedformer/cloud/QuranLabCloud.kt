@@ -1,5 +1,6 @@
 package ai.quranlab.tajweedformer.cloud
 
+import ai.quranlab.tajweedformer.KeyBuilds
 import ai.quranlab.tajweedformer.ManifestVerifier
 import ai.quranlab.tajweedformer.sharing.ContributorKeyStore
 import ai.quranlab.tajweedformer.sharing.SecretBox
@@ -86,8 +87,18 @@ internal class QuranLabCloud(val options: CloudOptions, val env: CloudEnvironmen
     val key: QuranLabKey? = QuranLabKey.parse(options.key)
     private val cloudDir = File(env.storage, "cloud")
 
-    /** The refusal that stops a model on this device, remembered across launches (SPEC 15.3). */
-    val refusals = Refusals(cloudDir)
+    /** SDK 4.1.2: the name this Client's state is kept under: its key id ([KeyBuilds.tagOf]). */
+    val keyTag: String = KeyBuilds.tagOf(options.key)
+
+    /**
+     * 50.2 items 1 and 2: this key's stored state (`cloud/keys/<key id>`: the app token, the signed config with its ETag,
+     * pin and fresh stamp, the remembered refusal); another key's on the same storage is never read or sent. What the
+     * storage kept before section 50 goes to its key first ([KeyBuilds.adopt]).
+     */
+    private val keyDir: File = KeyBuilds.dir(env.storage, keyTag).also { KeyBuilds.adopt(env.storage, keyTag) }
+
+    /** The refusal that stops a model on this device, remembered across launches (SPEC 15.3); 50.2: this key's. */
+    val refusals = Refusals(keyDir)
 
     /** Every API answer: a 401 or a 403 whose body carries a stop reason is remembered as a refusal of the API. A
      *  stop reason under any other status is not a stop (SPEC 15.3). */
@@ -100,9 +111,9 @@ internal class QuranLabCloud(val options: CloudOptions, val env: CloudEnvironmen
     val api = QuranLabApi(options.apiUrl, env.http, endpoints, holds) { r ->
         if (r.status == 401 || r.status == 403) r.error.reason?.let { if (ModelGate.stops(r.status, it)) refusals.stop(it, Refusals.API) }
     }
-    val config = ConfigStore(cloudDir, options.trustedKeys, env.clock)
+    val config = ConfigStore(keyDir, options.trustedKeys, env.clock)
     val tokens: TokenProvider? = key?.let {
-        TokenProvider(api, it, env.app, cloudDir, env.integrity, env.clock,
+        TokenProvider(api, it, env.app, keyDir, env.integrity, env.clock,
             projectNumber = { currentConfig?.flags?.playIntegrityProjectNumber },
             issued = { refusals.apiAccepted(freshConfig = false) })
     }
@@ -411,7 +422,7 @@ internal class QuranLabCloud(val options: CloudOptions, val env: CloudEnvironmen
             lastConfigError = null
             lastConfigCause = null
             lastConfigAt = env.clock()
-            try { cloudDir.mkdirs(); configAtFile.writeText(lastConfigAt.toString()) } catch (_: Exception) {}
+            try { keyDir.mkdirs(); configAtFile.writeText(lastConfigAt.toString()) } catch (_: Exception) {}
             applyFlags(c)
             noteSdkLatest(c)
             c?.pinUnavailable?.let { v -> if (env.debugBuild) try { env.log("model version $v is not available for this SDK: using ${c.recommendedVersion}") } catch (_: Exception) {} }
@@ -432,8 +443,9 @@ internal class QuranLabCloud(val options: CloudOptions, val env: CloudEnvironmen
         }
     }
 
-    /** When the config in force was last answered (ms), kept across restarts for [refreshConfigIfOlder]. */
-    private val configAtFile get() = File(cloudDir, "config.at")
+    /** When the config in force was last answered (ms), kept across restarts for [refreshConfigIfOlder]; 50.2: this key's,
+     *  so another key's answer never makes this key's config fresh. */
+    private val configAtFile get() = File(keyDir, "config.at")
 
     /**
      * Contract 28.11 item 5 (SDK 4.0.2): the config is asked at launch, when the app comes to the foreground and at a
@@ -450,7 +462,7 @@ internal class QuranLabCloud(val options: CloudOptions, val env: CloudEnvironmen
         return config.current != null && at <= now && now - at < CONFIG_MAX_AGE_MS
     }
 
-    private val pinFile get() = File(cloudDir, "config.pin")
+    private val pinFile get() = File(keyDir, "config.pin")
 
     /** The pin the stored config was asked with ("" for none). */
     private fun pinOfStored(): String? = try { pinFile.takeIf { it.isFile }?.readText()?.trim()?.takeIf { it.isNotEmpty() } } catch (_: Exception) { null }
@@ -461,7 +473,7 @@ internal class QuranLabCloud(val options: CloudOptions, val env: CloudEnvironmen
 
     private fun rememberPin(pin: String?) {
         try {
-            if (pin == null) pinFile.delete() else { cloudDir.mkdirs(); pinFile.writeText(pin) }
+            if (pin == null) pinFile.delete() else { keyDir.mkdirs(); pinFile.writeText(pin) }
         } catch (_: Exception) {
         }
     }

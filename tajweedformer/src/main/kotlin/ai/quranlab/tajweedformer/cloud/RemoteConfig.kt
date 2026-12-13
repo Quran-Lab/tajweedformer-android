@@ -272,7 +272,8 @@ internal class ConfigRejected(message: String) : Exception(message) {
 }
 
 /**
- * The last good signed config on disk (`<storage>/cloud/config.*`): the exact body, its signature,
+ * The last good signed config on disk (SDK 4.1.2, contract 50.2 item 2: the key's it was asked under,
+ * `<storage>/cloud/keys/<key id>/config.*`, used by that key's Client only): the exact body, its signature,
  * key id and ETag, re-verified at every read. Refresh per section 3: conditional with the stored
  * ETag (304 = still current); without it when the stored body is within an hour of expiry.
  */

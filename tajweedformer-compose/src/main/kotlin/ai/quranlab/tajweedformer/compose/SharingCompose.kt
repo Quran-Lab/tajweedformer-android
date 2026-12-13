@@ -1,5 +1,6 @@
 package ai.quranlab.tajweedformer.compose
 
+import ai.quranlab.tajweedformer.SettingsTaps
 import ai.quranlab.tajweedformer.SharingDialogs
 import ai.quranlab.tajweedformer.SharingTheme
 import ai.quranlab.tajweedformer.SheetBar
@@ -14,10 +15,14 @@ import ai.quranlab.tajweedformer.sharing.SheetExit
 import ai.quranlab.tajweedformer.sharing.Sharing
 import ai.quranlab.tajweedformer.sharing.SharingCopy
 import android.app.Activity
+import android.content.Context
 import android.content.ContextWrapper
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -55,7 +60,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCompositionContext
@@ -127,14 +134,17 @@ import kotlinx.coroutines.launch
  * colours, light or dark with the system's night mode, and the app's `MaterialTheme` primary colour as the accent
  * (Quran Lab's green when the app sets no colour scheme). A style changes how the words look, never the words (those
  * are the copy deck's, or the app's own set with `client.sharing.setWording`), the order of the sheet or the name
- * "Quran Lab" at its top, so it does not change the consent version.
+ * "Quran Lab" at its top, so it does not change the consent version. The settings rows' switch is drawn in the accent
+ * when on; an app that wants its settings screen's own switch there passes it to [SharingSettings] (`switch`), so a
+ * style has no switch colours of its own.
  */
 public class SharingStyle(
     public val container: Color = Color.Unspecified,
     public val content: Color = Color.Unspecified,
     /**
-     * Both buttons use it: the two choices have equal weight. Unspecified: the app's `MaterialTheme` primary. When it
-     * is under 4.5 to 1 as a label on its own tint, the "Not now" label and the icons use the text colour.
+     * Both buttons use it: the two choices have equal weight; so do the icons and the settings switch when on.
+     * Unspecified: the app's `MaterialTheme` primary. When it is under 4.5 to 1 as a label on its own tint, the "Not
+     * now" label and the icons use the text colour.
      */
     public val accent: Color = Color.Unspecified,
     /** The sheet's outline; the cards and buttons keep theirs. */
@@ -220,17 +230,39 @@ private fun SheetIconImage(icon: SheetIcon, color: Int, size: Dp, modifier: Modi
     }
 }
 
-/** The design's switch, drawn as in the Views dialog: a track in the accent when on, a white thumb. */
+/** The switch's easing: fast out, slow in, as the Views drawing's ([SheetDesign.SWITCH_MS]). */
+private val SwitchEasing = CubicBezierEasing(0.4f, 0f, 0.2f, 1f)
+
+/**
+ * Where the design's switch is drawn for [on]: 0 off, 1 on, between while it moves (SDK 4.1.2). It moves in
+ * [SheetDesign.SWITCH_MS] on Compose's animation clock, which follows the system's animation setting; the first
+ * value is drawn at once.
+ */
 @Composable
-private fun SheetSwitchImage(on: Boolean, look: ComposeLook) {
+internal fun rememberSwitchProgress(on: Boolean): State<Float> =
+    animateFloatAsState(if (on) 1f else 0f, tween(SheetDesign.SWITCH_MS, easing = SwitchEasing), label = "sharing switch")
+
+/**
+ * The design's switch, drawn as in the Views settings: a track in the accent when on, a white thumb. Since 4.1.2 it
+ * moves as a platform switch does: the thumb slides and the track's colour passes over ([rememberSwitchProgress]).
+ * Decoration: the row around it is the switch for a screen reader.
+ */
+@Composable
+internal fun SheetSwitchImage(on: Boolean, look: ComposeLook) {
+    val progress by rememberSwitchProgress(on)
+    SheetSwitchDrawing({ progress }, look)
+}
+
+/** The design's switch at [progress] (read at draw time, so a move redraws without recomposing). */
+@Composable
+internal fun SheetSwitchDrawing(progress: () -> Float, look: ComposeLook) {
     val k = look.colors
     Canvas(Modifier.size(SheetDesign.SWITCH_W.dp, SheetDesign.SWITCH_H.dp)) {
+        val p = progress()
         val h = size.height
-        drawRoundRect(Color(if (on) k.accent else k.switchOff), cornerRadius = CornerRadius(h / 2, h / 2))
+        drawRoundRect(Color(SheetDesign.switchTrack(k, p)), cornerRadius = CornerRadius(h / 2, h / 2))
         val inset = SheetDesign.THUMB_INSET.dp.toPx()
-        val r = h / 2 - inset
-        val end = on != look.rtl
-        drawCircle(Color(k.thumb), r, Offset(if (end) size.width - inset - r else inset + r, h / 2))
+        drawCircle(Color(k.thumb), h / 2 - inset, Offset(SheetDesign.thumbCentre(size.width, h, inset, p, look.rtl), h / 2))
     }
 }
 
@@ -642,6 +674,10 @@ public fun SharingSheetHost(client: TajweedClient, style: SharingStyle = Sharing
     }
 }
 
+/** The activity of [this] context, through the wrappers an app or a library may put around it (none: null). */
+private fun Context.activity(): Activity? =
+    generateSequence(this) { (it as? ContextWrapper)?.baseContext }.firstOrNull { it is Activity } as? Activity
+
 /**
  * The settings rows: "Share my recitations" (off ends the upload in progress and deletes the unsent
  * queue), "What is shared", "Delete what I shared" and the recovery code. Deletion and the code
@@ -650,37 +686,86 @@ public fun SharingSheetHost(client: TajweedClient, style: SharingStyle = Sharing
  * ```
  * SharingSettings(client)
  * ```
+ *
+ * [switch] (4.1.2) draws the switch of "Share my recitations", so that it matches the app's other settings. Null, the
+ * default, is the design's switch in [style]'s accent, which slides between on and off. The app's switch is given the
+ * state and the change, for example Material's:
+ *
+ * ```
+ * SharingSettings(client, switch = { checked, onCheckedChange -> Switch(checked, onCheckedChange) })
+ * ```
+ *
+ * Only the drawing is the app's. The row's words, its place among the rows and what on and off do stay the SDK's:
+ * `onCheckedChange` does what a tap on the row does, and the whole row stays one switch for a screen reader (the app
+ * switch's own semantics are left out, so it is not read twice). The rows follow every change of the state while they
+ * are on screen (`client.sharing.isOnFlow`), a deletion included.
  */
 @Composable
-public fun SharingSettings(client: TajweedClient, style: SharingStyle = SharingStyle()) {
+public fun SharingSettings(
+    client: TajweedClient,
+    style: SharingStyle = SharingStyle(),
+    switch: (@Composable (checked: Boolean, onCheckedChange: (Boolean) -> Unit) -> Unit)? = null,
+) {
     val sharing = client.cloud.sharing
-    val c = sharing.copy
-    val activity = LocalContext.current as? Activity
-    var on by remember { mutableStateOf(sharing.isOn) }
+    val activity = LocalContext.current.activity()
+    // what the switch shows: the state, or while taps wait to be run (SettingsTaps), the learner's last tap
+    var on by remember(sharing) { mutableStateOf(sharing.isOn) }
+    val pending = remember(sharing) { mutableIntStateOf(0) }
+    LaunchedEffect(sharing) {
+        sharing.isOnFlow.collect { if (pending.intValue == 0) on = it }
+    }
+    SettingsRows(sharing.copy, style, on,
+        onToggle = { v ->
+            on = v
+            pending.intValue++
+            SettingsTaps.setOn(sharing, v) {
+                pending.intValue--
+                if (pending.intValue == 0) on = sharing.isOn
+            }
+        },
+        onWhat = { activity?.let { SharingDialogs.whatIsShared(it, sharing, SharingTheme.current) } },
+        onDelete = { activity?.let { SharingDialogs.confirmDelete(it, sharing, SharingTheme.current) } },
+        onCode = { activity?.let { SharingDialogs.showRecoveryCode(it, sharing, SharingTheme.current) } },
+        switch = switch)
+}
+
+/**
+ * The settings rows as drawn for the deck [c], [on] and the app's [switch] (null: the design's): what [SharingSettings]
+ * shows, and what the screenshot tests draw. The switch's row is one switch for a screen reader and a tap anywhere in
+ * it; the switch itself is drawing only.
+ */
+@Composable
+internal fun SettingsRows(
+    c: SharingCopy,
+    style: SharingStyle,
+    on: Boolean,
+    onToggle: (Boolean) -> Unit,
+    onWhat: () -> Unit,
+    onDelete: () -> Unit,
+    onCode: () -> Unit,
+    switch: (@Composable (checked: Boolean, onCheckedChange: (Boolean) -> Unit) -> Unit)? = null,
+) {
     val look = rememberLook(style, c)
     val type = SheetDesign.body(look.script)
     val k = look.colors
     val row = Modifier.fillMaxWidth().heightIn(min = SheetDesign.SETTINGS_ROW.dp)
     CompositionLocalProvider(LocalLayoutDirection provides if (c.rtl) LayoutDirection.Rtl else LayoutDirection.Ltr) {
         Column(Modifier.fillMaxWidth()) {
-            Row(row.toggleable(value = on, role = Role.Switch, onValueChange = { v ->
-                on = v
-                Thread { sharing.setOn(v) }.start()
-            }).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                SheetText(c["settings.toggle"], type, k.text, look, Modifier.weight(1f))
+            // the text keeps 8 above and below, the switch is centred in the row: the design's switch sits where it
+            // always did, and an app's switch with its own touch padding (Material's 48) does not make the row taller
+            Row(row.toggleable(value = on, role = Role.Switch, onValueChange = onToggle), verticalAlignment = Alignment.CenterVertically) {
+                SheetText(c["settings.toggle"], type, k.text, look, Modifier.weight(1f).padding(vertical = 8.dp))
                 Spacer(Modifier.width(SheetDesign.ICON_GAP.dp))
-                SheetSwitchImage(on, look)
+                if (switch == null) SheetSwitchImage(on, look)
+                else Box(Modifier.clearAndSetSemantics {}, contentAlignment = Alignment.Center) { switch(on, onToggle) }
             }
-            Row(row.clickable { activity?.let { SharingDialogs.whatIsShared(it, sharing, SharingTheme.current) } }.padding(vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically) {
+            Row(row.clickable(onClick = onWhat).padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 SheetText(c["settings.what"], type, k.text, look)
             }
-            Row(row.clickable { activity?.let { SharingDialogs.confirmDelete(it, sharing, SharingTheme.current) { on = sharing.isOn } } }.padding(vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically) {
+            Row(row.clickable(onClick = onDelete).padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 SheetText(c["settings.delete"], type, k.text, look)
             }
-            Row(row.clickable { activity?.let { SharingDialogs.showRecoveryCode(it, sharing, SharingTheme.current) } }.padding(vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically) {
+            Row(row.clickable(onClick = onCode).padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 SheetText(c["recovery.reveal"], type, k.text, look)
             }
         }

@@ -9,7 +9,7 @@ import java.security.MessageDigest
 
 /**
  * The production pin (integration, beside the unit tests' test release): the Core release the AAR ships, named by
- * native/core/CORE_RELEASE (4.1.0-c4 and its shipped files' SHA-256), checked in the release folder TJ_CORE_PRODUCTION
+ * native/core/CORE_RELEASE (4.1.1-c4 since SDK 4.1.2, and its shipped files' SHA-256), checked in the release folder TJ_CORE_PRODUCTION
  * names (what `-PcoreShip` takes: `ship/android-<abi>/qlcore.so` and `record.json`):
  * - the record is that release, and names each Android file with the SHA-256 CORE_RELEASE pins;
  * - each file is that file, byte for byte;

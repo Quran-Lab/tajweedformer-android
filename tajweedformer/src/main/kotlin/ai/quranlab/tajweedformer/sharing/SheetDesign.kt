@@ -140,6 +140,41 @@ internal object SheetDesign {
     const val SWITCH_H = 32f
     const val THUMB_INSET = 3f
 
+    /**
+     * The switch's move between off and on (SDK 4.1.2, the design README's "The settings switch"): the thumb slides and
+     * the track's colour passes from one to the other in this many milliseconds, eased fast out, slow in (Material's
+     * standard curve, cubic-bezier 0.4, 0, 0.2, 1). Both toolkits run it on the platform's animation clock, so it
+     * changes at once where the system turns animations off.
+     */
+    const val SWITCH_MS = 200
+
+    /**
+     * The track's colour at [progress] (0 off, 1 on): the off colour and the accent mixed channel by channel in sRGB, in
+     * the thumb's proportion. At 0 and 1 exactly the two colours of the drawing at rest.
+     */
+    fun switchTrack(colors: SheetColors, progress: Float): Int = when {
+        progress <= 0f -> colors.switchOff
+        progress >= 1f -> colors.accent
+        else -> mix(colors.accent, colors.switchOff, progress)
+    }
+
+    /**
+     * The thumb's centre from the switch's left edge, in the switch's own units ([width], [height] and [inset] in the
+     * same unit): at the leading end when off, at the trailing end when on, [progress] of the way between; [rtl] (the
+     * deck's direction) mirrors it.
+     */
+    fun thumbCentre(width: Float, height: Float, inset: Float, progress: Float, rtl: Boolean): Float {
+        val r = height / 2 - inset
+        val left = inset + r
+        val right = width - inset - r
+        val (from, to) = if (rtl) right to left else left to right
+        return when {
+            progress <= 0f -> from
+            progress >= 1f -> to
+            else -> from + (to - from) * progress
+        }
+    }
+
     /** A rows' least height in the settings view (a touch target). */
     const val SETTINGS_ROW = 48f
 

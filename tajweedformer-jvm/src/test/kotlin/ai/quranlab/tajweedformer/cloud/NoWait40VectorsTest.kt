@@ -111,7 +111,7 @@ class NoWait40VectorsTest : ai.quranlab.tajweedformer.OpenChecked() {
                         // one downloads beside it on this network and is prepared in the background (its lease kept); the
                         // next open is its trial, and it opens from then on
                         cl.model().also { m -> assertEquals(name, kit.served.build, m.build); m.close() }
-                        val update = File(File(kit.storage, "models"), "update.json")
+                        val update = File(File(kit.storage, "models"), "update.testkey01.json")
                         val until = System.currentTimeMillis() + 60_000
                         while (ai.quranlab.tajweedformer.UpdateRecord.read(update)?.prepared != true && System.currentTimeMillis() < until) Thread.sleep(50)
                         cl.model().also { m ->

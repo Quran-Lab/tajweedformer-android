@@ -193,6 +193,9 @@ internal class Sharing internal constructor(private val cloud: QuranLabCloud) {
      */
     val isOn: Boolean get() = state.granted
 
+    /** [isOn] as a flow (SDK 4.1.2): always its value, changed with every change of the consent state. */
+    val isOnFlow: kotlinx.coroutines.flow.StateFlow<Boolean> get() = state.grantedFlow
+
     /** Sessions are being shared now. */
     val active: Boolean get() = available && isOn
 

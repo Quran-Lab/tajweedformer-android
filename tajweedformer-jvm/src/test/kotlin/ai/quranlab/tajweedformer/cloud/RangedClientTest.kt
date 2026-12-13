@@ -144,7 +144,7 @@ class RangedClientTest : OpenChecked() {
             val e = error { launch(s, dir).model() }
             assertEquals("invalid_key", e?.code)
             assertEquals("a model file, a part or a record is left when the call returns", emptyList<String>(), modelFiles(dir))
-            assertTrue("the refusal is remembered", File(File(dir, "cloud"), "refused.json").isFile)
+            assertTrue("the refusal is remembered", File(ai.quranlab.tajweedformer.KeyBuilds.dir(dir, "testkey01"), "refused.json").isFile)
             // nothing more of the model is asked for once the call has returned
             val n = s.requests.size
             Thread.sleep(500)
@@ -223,7 +223,7 @@ class RangedClientTest : OpenChecked() {
         val e = error { launch(s, dir).model() }
         assertEquals("$status to a range with a stop reason in its body", "download_failed", e?.code)
         assertEquals("$status: how often the range was asked for: ${big(s)}", asked, big(s).count { it.range == third })
-        assertFalse("$status to a range was remembered as a refusal", File(File(dir, "cloud"), "refused.json").exists())
+        assertFalse("$status to a range was remembered as a refusal", File(ai.quranlab.tajweedformer.KeyBuilds.dir(dir, "testkey01"), "refused.json").exists())
         val left = modelFiles(dir)
         assertTrue("$status to a range removed the part or its map: $left", left.any { it.endsWith("$BIG.part") } && left.any { it.endsWith("$BIG.part.ranges") })
         // nothing stops the next call: it needs the ranges that were not complete, and the model opens
@@ -262,7 +262,7 @@ class RangedClientTest : OpenChecked() {
                 if (path == BIG && r == third) ServedModel.Answer(403, """{"error":"app_blocked","message":"This app is not served.","reason":"app_blocked"}""") else null
             }
             assertEquals("server_rejected", error { launch(s, dir).model() }?.code)
-            assertTrue("a 403 with a stop reason was not remembered", File(File(dir, "cloud"), "refused.json").isFile)
+            assertTrue("a 403 with a stop reason was not remembered", File(ai.quranlab.tajweedformer.KeyBuilds.dir(dir, "testkey01"), "refused.json").isFile)
             assertEquals("a model file, a part or a record is left when the call returns", emptyList<String>(), modelFiles(dir))
         }
     }
@@ -322,7 +322,7 @@ class RangedClientTest : OpenChecked() {
             val took = (System.nanoTime() - t) / 1_000_000
             assertEquals("the call's error after $took ms", "invalid_key", e?.code)
             assertEquals("a model file, a part or a record is left when the call returns (after $took ms)", emptyList<String>(), modelFiles(dir))
-            assertTrue("the refusal is remembered", File(File(dir, "cloud"), "refused.json").isFile)
+            assertTrue("the refusal is remembered", File(ai.quranlab.tajweedformer.KeyBuilds.dir(dir, "testkey01"), "refused.json").isFile)
         }
     }
 

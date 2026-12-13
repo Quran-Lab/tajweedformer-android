@@ -59,10 +59,13 @@ dependencies {
     if (sdkAar == null) {
         implementation(project(":tajweedformer"))
     } else {
-        // the AAR as a file has no POM: these are the dependencies its POM names
+        // the AAR as a file has no POM: these are the dependencies its POM names, every one of them (without Play
+        // Integrity R8 fails the release build on the SDK's references to it); QuickStartDocTest keeps the list equal
+        // to the library's own dependencies
         implementation(files(sdkAar))
         implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.3")
         implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
         implementation("androidx.work:work-runtime:2.9.1")
+        implementation("com.google.android.play:integrity:1.4.0")
     }
 }

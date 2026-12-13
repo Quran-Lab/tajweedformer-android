@@ -1,0 +1,685 @@
+{
+ "format": "quranlab-contract.key-builds-50/1",
+ "section": "50",
+ "version": "1.34.0",
+ "about": "A key's own builds: the key id of a developer key, the stored token and stored state of a key, each key's build in use and the builds a prune keeps, and whether the lease route leases the asked version. Made by sdk_4.0.0/tools/keybuilds50.py; builds, key ids and signatures are made up.",
+ "counts": {
+  "key_id": 12,
+  "token": 9,
+  "stored": 6,
+  "in_use": 16,
+  "prune_keeps": 5,
+  "lease": 14
+ },
+ "key_id": [
+  {
+   "name": "a production key",
+   "key": "qlk_v1_kr5ghj3zb5u6_AbCdEfGhIjKlMnOpQrStUv",
+   "key_id": "kr5ghj3zb5u6"
+  },
+  {
+   "name": "a development key",
+   "key": "qlk_v1_kgo32vfzjoxh_AbCdEfGhIjKlMnOpQrStUv",
+   "key_id": "kgo32vfzjoxh"
+  },
+  {
+   "name": "an id with a hyphen",
+   "key": "qlk_v1_ab-cd_AbCdEfGhIjKlMnOpQrStUv",
+   "key_id": "ab-cd"
+  },
+  {
+   "name": "a signature with _ and -",
+   "key": "qlk_v1_k123_a_b-c_d-e_f-g_h-i_j-k_",
+   "key_id": "k123"
+  },
+  {
+   "name": "the shortest id",
+   "key": "qlk_v1_ab_AbCdEfGhIjKlMnOpQrStUv",
+   "key_id": null
+  },
+  {
+   "name": "three characters",
+   "key": "qlk_v1_abc_AbCdEfGhIjKlMnOpQrStUv",
+   "key_id": "abc"
+  },
+  {
+   "name": "an id with _ is not of the form",
+   "key": "qlk_v1_local_test_AbCdEfGhIjKlMnOpQrStUv",
+   "key_id": null
+  },
+  {
+   "name": "a signature one short",
+   "key": "qlk_v1_kr5ghj3zb5u6_AbCdEfGhIjKlMnOpQrStU",
+   "key_id": null
+  },
+  {
+   "name": "upper case id",
+   "key": "qlk_v1_KR5GHJ3ZB5U6_AbCdEfGhIjKlMnOpQrStUv",
+   "key_id": null
+  },
+  {
+   "name": "another prefix",
+   "key": "qlk_v2_kr5ghj3zb5u6_AbCdEfGhIjKlMnOpQrStUv",
+   "key_id": null
+  },
+  {
+   "name": "an id ending in -",
+   "key": "qlk_v1_abc-_AbCdEfGhIjKlMnOpQrStUv",
+   "key_id": null
+  },
+  {
+   "name": "empty",
+   "key": "",
+   "key_id": null
+  }
+ ],
+ "token": [
+  {
+   "name": "the key's own v1 token",
+   "key_id": "kr5ghj3zb5u6",
+   "token": "qlt_v1.eyJ2IjoxLCJhcHAiOiJ3aW5kb3dzOm9yZy5leGFtcGxlLmFwcCIsImF0dCI6ZmFsc2UsImV4cCI6MTc5NzAwMDAwMCwiayI6ImtyNWdoajN6YjV1NiJ9.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "use": true
+  },
+  {
+   "name": "another key's v1 token",
+   "key_id": "kr5ghj3zb5u6",
+   "token": "qlt_v1.eyJ2IjoxLCJhcHAiOiJ3aW5kb3dzOm9yZy5leGFtcGxlLmFwcCIsImF0dCI6ZmFsc2UsImV4cCI6MTc5NzAwMDAwMCwiayI6ImtnbzMydmZ6am94aCJ9.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "use": false
+  },
+  {
+   "name": "the key's own v2 token",
+   "key_id": "kgo32vfzjoxh",
+   "token": "qlt_v2.eyJ2IjoyLCJhcHAiOiJ3aW5kb3dzOm9yZy5leGFtcGxlLmFwcCIsImV4cCI6MTc5NzAwMDAwMCwiayI6ImtnbzMydmZ6am94aCIsImlzcyI6ImNmIiwibiI6IkFBQUFBQUFBQUFBQUFBQUEiLCJhdHQiOmZhbHNlfQ.yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+   "use": true
+  },
+  {
+   "name": "another key's v2 token",
+   "key_id": "kgo32vfzjoxh",
+   "token": "qlt_v2.eyJ2IjoyLCJhcHAiOiJ3aW5kb3dzOm9yZy5leGFtcGxlLmFwcCIsImV4cCI6MTc5NzAwMDAwMCwiayI6ImtyNWdoajN6YjV1NiIsImlzcyI6ImNmIiwibiI6IkFBQUFBQUFBQUFBQUFBQUEiLCJhdHQiOmZhbHNlfQ.yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+   "use": false
+  },
+  {
+   "name": "a token with no k",
+   "key_id": "kr5ghj3zb5u6",
+   "token": "qlt_v1.eyJ2IjoxLCJhcHAiOiJ3aW5kb3dzOm9yZy5leGFtcGxlLmFwcCIsImF0dCI6ZmFsc2UsImV4cCI6MTc5NzAwMDAwMH0.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "use": true
+  },
+  {
+   "name": "a token whose payload is not JSON",
+   "key_id": "kr5ghj3zb5u6",
+   "token": "qlt_v1.bm90IGpzb24gYXQgYWxs.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "use": true
+  },
+  {
+   "name": "not a token of either form",
+   "key_id": "kr5ghj3zb5u6",
+   "token": "qlt_v1.test",
+   "use": true
+  },
+  {
+   "name": "k is not text",
+   "key_id": "kr5ghj3zb5u6",
+   "token": "qlt_v1.eyJ2IjoxLCJhcHAiOiJ4IiwiYXR0IjpmYWxzZSwiZXhwIjoxLCJrIjo3fQ.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "use": true
+  },
+  {
+   "name": "a Client with no key id: another key's token",
+   "key_id": null,
+   "token": "qlt_v1.eyJ2IjoxLCJhcHAiOiJ4IiwiYXR0IjpmYWxzZSwiZXhwIjoxLCJrIjoia3I1Z2hqM3piNXU2In0.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "use": false
+  }
+ ],
+ "stored": [
+  {
+   "name": "written with this key",
+   "key_id": "kr5ghj3zb5u6",
+   "stored_key": "kr5ghj3zb5u6",
+   "token_key": "kgo32vfzjoxh",
+   "owner": "kr5ghj3zb5u6",
+   "use": true
+  },
+  {
+   "name": "written with the other key",
+   "key_id": "kr5ghj3zb5u6",
+   "stored_key": "kgo32vfzjoxh",
+   "token_key": "kr5ghj3zb5u6",
+   "owner": "kgo32vfzjoxh",
+   "use": false
+  },
+  {
+   "name": "before 50, the stored token this key's",
+   "key_id": "kr5ghj3zb5u6",
+   "stored_key": null,
+   "token_key": "kr5ghj3zb5u6",
+   "owner": "kr5ghj3zb5u6",
+   "use": true
+  },
+  {
+   "name": "before 50, the stored token the other key's",
+   "key_id": "kr5ghj3zb5u6",
+   "stored_key": null,
+   "token_key": "kgo32vfzjoxh",
+   "owner": "kgo32vfzjoxh",
+   "use": false
+  },
+  {
+   "name": "before 50, no token or one that names no key",
+   "key_id": "kr5ghj3zb5u6",
+   "stored_key": null,
+   "token_key": null,
+   "owner": "kr5ghj3zb5u6",
+   "use": true
+  },
+  {
+   "name": "a development Client, state of the production key",
+   "key_id": "kgo32vfzjoxh",
+   "stored_key": "kr5ghj3zb5u6",
+   "token_key": "kr5ghj3zb5u6",
+   "owner": "kr5ghj3zb5u6",
+   "use": false
+  }
+ ],
+ "in_use": [
+  {
+   "name": "its own record, the config names it",
+   "key_id": "kr5ghj3zb5u6",
+   "records": [
+    {
+     "key": "kr5ghj3zb5u6",
+     "build": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+     "key": "kgo32vfzjoxh",
+     "build": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+   ],
+   "legacy": null,
+   "config": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "in_use": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "adopted": false,
+   "open": "in_use"
+  },
+  {
+   "name": "its own record, the config names another: an update",
+   "key_id": "kr5ghj3zb5u6",
+   "records": [
+    {
+     "key": "kr5ghj3zb5u6",
+     "build": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+   ],
+   "legacy": null,
+   "config": "cccccccccccccccccccccccccccccccccccccccc",
+   "in_use": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "adopted": false,
+   "open": "in_use_update"
+  },
+  {
+   "name": "its own record, no config in force",
+   "key_id": "kr5ghj3zb5u6",
+   "records": [
+    {
+     "key": "kr5ghj3zb5u6",
+     "build": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+   ],
+   "legacy": null,
+   "config": null,
+   "in_use": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "adopted": false,
+   "open": "in_use"
+  },
+  {
+   "name": "only the other key's record, the config names its build: a first install of it",
+   "key_id": "kr5ghj3zb5u6",
+   "records": [
+    {
+     "key": "kgo32vfzjoxh",
+     "build": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+   ],
+   "legacy": null,
+   "config": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "in_use": null,
+   "adopted": false,
+   "open": "first_install"
+  },
+  {
+   "name": "only the other key's record, the config names the same build: still a first install (files there)",
+   "key_id": "kr5ghj3zb5u6",
+   "records": [
+    {
+     "key": "kgo32vfzjoxh",
+     "build": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+   ],
+   "legacy": null,
+   "config": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "in_use": null,
+   "adopted": false,
+   "open": "first_install"
+  },
+  {
+   "name": "only the other key's record, no config in force: nothing to open",
+   "key_id": "kr5ghj3zb5u6",
+   "records": [
+    {
+     "key": "kgo32vfzjoxh",
+     "build": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+   ],
+   "legacy": null,
+   "config": null,
+   "in_use": null,
+   "adopted": false,
+   "open": "needs_connection"
+  },
+  {
+   "name": "the report: production on stable, the development key's 4.1.3 current",
+   "key_id": "kr5ghj3zb5u6",
+   "records": [
+    {
+     "key": "kgo32vfzjoxh",
+     "build": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+   ],
+   "legacy": null,
+   "config": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "in_use": null,
+   "adopted": false,
+   "open": "first_install"
+  },
+  {
+   "name": "a record before 50, owned by this key, config names it",
+   "key_id": "kr5ghj3zb5u6",
+   "records": [],
+   "legacy": {
+    "build": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "owner": "kr5ghj3zb5u6"
+   },
+   "config": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "in_use": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "adopted": true,
+   "open": "in_use"
+  },
+  {
+   "name": "a record before 50, owned by this key, config names another: an update (a learner mid-update)",
+   "key_id": "kr5ghj3zb5u6",
+   "records": [],
+   "legacy": {
+    "build": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "owner": "kr5ghj3zb5u6"
+   },
+   "config": "cccccccccccccccccccccccccccccccccccccccc",
+   "in_use": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "adopted": true,
+   "open": "in_use_update"
+  },
+  {
+   "name": "a record before 50, owned by this key, offline",
+   "key_id": "kr5ghj3zb5u6",
+   "records": [],
+   "legacy": {
+    "build": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "owner": "kr5ghj3zb5u6"
+   },
+   "config": null,
+   "in_use": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "adopted": true,
+   "open": "in_use"
+  },
+  {
+   "name": "a record before 50, owned by the other key: a first install",
+   "key_id": "kr5ghj3zb5u6",
+   "records": [],
+   "legacy": {
+    "build": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "owner": "kgo32vfzjoxh"
+   },
+   "config": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "in_use": null,
+   "adopted": false,
+   "open": "first_install"
+  },
+  {
+   "name": "a record before 50, owned by the other key, offline",
+   "key_id": "kr5ghj3zb5u6",
+   "records": [],
+   "legacy": {
+    "build": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "owner": "kgo32vfzjoxh"
+   },
+   "config": null,
+   "in_use": null,
+   "adopted": false,
+   "open": "needs_connection"
+  },
+  {
+   "name": "its own record wins over a record before 50",
+   "key_id": "kr5ghj3zb5u6",
+   "records": [
+    {
+     "key": "kr5ghj3zb5u6",
+     "build": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+   ],
+   "legacy": {
+    "build": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "owner": "kr5ghj3zb5u6"
+   },
+   "config": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "in_use": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "adopted": false,
+   "open": "in_use"
+  },
+  {
+   "name": "nothing at all, a config: a first install",
+   "key_id": "kr5ghj3zb5u6",
+   "records": [],
+   "legacy": null,
+   "config": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "in_use": null,
+   "adopted": false,
+   "open": "first_install"
+  },
+  {
+   "name": "nothing at all, offline",
+   "key_id": "kr5ghj3zb5u6",
+   "records": [],
+   "legacy": null,
+   "config": null,
+   "in_use": null,
+   "adopted": false,
+   "open": "needs_connection"
+  },
+  {
+   "name": "the development key's view of the same folder",
+   "key_id": "kgo32vfzjoxh",
+   "records": [
+    {
+     "key": "kr5ghj3zb5u6",
+     "build": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+     "key": "kgo32vfzjoxh",
+     "build": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+   ],
+   "legacy": null,
+   "config": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "in_use": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "adopted": false,
+   "open": "in_use"
+  }
+ ],
+ "prune_keeps": [
+  {
+   "name": "two keys' records",
+   "records": [
+    {
+     "key": "kr5ghj3zb5u6",
+     "build": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+     "key": "kgo32vfzjoxh",
+     "build": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+   ],
+   "legacy": null,
+   "keep": null,
+   "kept": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+   ]
+  },
+  {
+   "name": "two keys, one switched to a third build",
+   "records": [
+    {
+     "key": "kr5ghj3zb5u6",
+     "build": "cccccccccccccccccccccccccccccccccccccccc"
+    },
+    {
+     "key": "kgo32vfzjoxh",
+     "build": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+   ],
+   "legacy": null,
+   "keep": "cccccccccccccccccccccccccccccccccccccccc",
+   "kept": [
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "cccccccccccccccccccccccccccccccccccccccc"
+   ]
+  },
+  {
+   "name": "a record before 50 kept",
+   "records": [
+    {
+     "key": "kgo32vfzjoxh",
+     "build": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+   ],
+   "legacy": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "keep": null,
+   "kept": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+   ]
+  },
+  {
+   "name": "one key",
+   "records": [
+    {
+     "key": "kr5ghj3zb5u6",
+     "build": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+   ],
+   "legacy": null,
+   "keep": "dddddddddddddddddddddddddddddddddddddddd",
+   "kept": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "dddddddddddddddddddddddddddddddddddddddd"
+   ]
+  },
+  {
+   "name": "no record",
+   "records": [],
+   "legacy": null,
+   "keep": null,
+   "kept": []
+  }
+ ],
+ "lease": [
+  {
+   "name": "the report: stable key asks beta's 4.1.3",
+   "asked": "4.1.3",
+   "selected": [
+    "4.0.0"
+   ],
+   "pin_noted": false,
+   "pin_selected": "4.1.3",
+   "named": [
+    "4.0.0"
+   ],
+   "allowed": false,
+   "by": null
+  },
+  {
+   "name": "the key's own channel version",
+   "asked": "4.0.0",
+   "selected": [
+    "4.0.0"
+   ],
+   "pin_noted": false,
+   "pin_selected": "4.0.0",
+   "named": [
+    "4.0.0"
+   ],
+   "allowed": true,
+   "by": "selection"
+  },
+  {
+   "name": "a staged release: the release's version",
+   "asked": "4.1.3",
+   "selected": [
+    "4.1.3",
+    "4.0.0"
+   ],
+   "pin_noted": false,
+   "pin_selected": "4.1.3",
+   "named": [
+    "4.0.0"
+   ],
+   "allowed": true,
+   "by": "selection"
+  },
+  {
+   "name": "a staged release: the previous version",
+   "asked": "4.0.0",
+   "selected": [
+    "4.1.3",
+    "4.0.0"
+   ],
+   "pin_noted": false,
+   "pin_selected": "4.0.0",
+   "named": [],
+   "allowed": true,
+   "by": "selection"
+  },
+  {
+   "name": "a pin in code, noted",
+   "asked": "4.1.3",
+   "selected": [
+    "4.0.0"
+   ],
+   "pin_noted": true,
+   "pin_selected": "4.1.3",
+   "named": [
+    "4.0.0"
+   ],
+   "allowed": true,
+   "by": "pin"
+  },
+  {
+   "name": "a pin in code, noted, to a version not public (not on alpha)",
+   "asked": "4.1.5",
+   "selected": [
+    "4.0.0"
+   ],
+   "pin_noted": true,
+   "pin_selected": "4.0.0",
+   "named": [
+    "4.0.0"
+   ],
+   "allowed": false,
+   "by": null
+  },
+  {
+   "name": "a pin in code, the note missed, named since",
+   "asked": "4.1.3",
+   "selected": [
+    "4.0.0"
+   ],
+   "pin_noted": false,
+   "pin_selected": "4.1.3",
+   "named": [
+    "4.0.0",
+    "4.1.3"
+   ],
+   "allowed": true,
+   "by": "named"
+  },
+  {
+   "name": "the build in use after the channel moved back to stable",
+   "asked": "4.1.3",
+   "selected": [
+    "4.0.0"
+   ],
+   "pin_noted": false,
+   "pin_selected": "4.1.3",
+   "named": [
+    "4.1.3",
+    "4.0.0"
+   ],
+   "allowed": true,
+   "by": "named"
+  },
+  {
+   "name": "named only for the other environment (not in this list)",
+   "asked": "4.1.3",
+   "selected": [
+    "4.0.0"
+   ],
+   "pin_noted": false,
+   "pin_selected": "4.1.3",
+   "named": [
+    "4.0.0"
+   ],
+   "allowed": false,
+   "by": null
+  },
+  {
+   "name": "no list: the rule before 50",
+   "asked": "4.1.3",
+   "selected": [
+    "4.0.0"
+   ],
+   "pin_noted": false,
+   "pin_selected": "4.1.3",
+   "named": null,
+   "allowed": true,
+   "by": "no_list"
+  },
+  {
+   "name": "no list, a version no pin gives",
+   "asked": "4.1.5",
+   "selected": [
+    "4.0.0"
+   ],
+   "pin_noted": false,
+   "pin_selected": "4.0.0",
+   "named": null,
+   "allowed": false,
+   "by": null
+  },
+  {
+   "name": "an empty list",
+   "asked": "4.1.3",
+   "selected": [
+    "4.0.0"
+   ],
+   "pin_noted": false,
+   "pin_selected": "4.1.3",
+   "named": [],
+   "allowed": false,
+   "by": null
+  },
+  {
+   "name": "a development key on beta asks 4.1.3",
+   "asked": "4.1.3",
+   "selected": [
+    "4.1.3"
+   ],
+   "pin_noted": false,
+   "pin_selected": "4.1.3",
+   "named": [
+    "4.1.3"
+   ],
+   "allowed": true,
+   "by": "selection"
+  },
+  {
+   "name": "alpha: the key's own channel",
+   "asked": "4.1.5",
+   "selected": [
+    "4.1.5",
+    "4.1.3"
+   ],
+   "pin_noted": false,
+   "pin_selected": "4.1.5",
+   "named": [],
+   "allowed": true,
+   "by": "selection"
+  }
+ ]
+}

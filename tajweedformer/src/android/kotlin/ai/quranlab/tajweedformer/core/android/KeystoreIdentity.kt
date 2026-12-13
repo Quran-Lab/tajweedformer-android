@@ -3,6 +3,7 @@ package ai.quranlab.tajweedformer.core.android
 import ai.quranlab.tajweedformer.core.AgreementKey
 import ai.quranlab.tajweedformer.core.Core
 import ai.quranlab.tajweedformer.core.InstallIdentity
+import ai.quranlab.tajweedformer.core.KeyMaking
 import ai.quranlab.tajweedformer.core.P256
 import ai.quranlab.tajweedformer.core.StateVault
 import ai.quranlab.tajweedformer.core.StickyBootId
@@ -12,7 +13,6 @@ import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
-import android.security.keystore.StrongBoxUnavailableException
 import java.io.File
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
@@ -36,7 +36,9 @@ import javax.crypto.spec.GCMParameterSpec
  *   `PURPOSE_AGREE_KEY` (ECDH in the Keystore); from API 26 to 30 (the Alcatel 1 is API 30) RSA-2048 with
  *   `PURPOSE_DECRYPT`, OAEP with SHA-1 and MGF1-SHA-1 (18.4.6: the one form the server's WebCrypto and the Keystore
  *   before API 34 both do). StrongBox (`setIsStrongBoxBacked`) where the device has `FEATURE_STRONGBOX_KEYSTORE`
- *   (API 28 and later), else the TEE; a software-only Keystore is allowed (its chain says so, and the server decides);
+ *   (API 28 and later), else the TEE; a software-only Keystore is allowed (its chain says so, and the server decides).
+ *   The order of the tries is [KeyMaking]'s: StrongBox failing in any way falls back to the TEE, and a Keystore that
+ *   makes keys but cannot sign an attestation chain makes the key without the challenge and sends no chain;
  * - the signing key, EC P-256 `PURPOSE_SIGN` with SHA-256, same backing, made once: it signs `install_sig`.
  *
  * Which alias is the install's is kept in `<dir>/install-key.json`. On a refusal of the attest the new key is deleted
@@ -79,11 +81,8 @@ internal class KeystoreIdentity(private val context: Context, private val dir: F
             if (strongBox && Build.VERSION.SDK_INT >= 28) b.setIsStrongBoxBacked(true)
             KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, STORE).apply { initialize(b.build()) }.generateKeyPair()
         }
-        try {
-            make(strongBoxPresent)
-        } catch (e: Exception) {
-            if (!strongBoxPresent || !isStrongBoxRefusal(e)) throw e
-            make(false)
+        KeyMaking.first(KeyMaking.order(strongBoxPresent, attest = false), { t -> make(t.strongBox) }) {
+            ks.deleteEntry(SIGN_ALIAS)
         }
         (ks.getKey(SIGN_ALIAS, null) as PrivateKey) to ks.getCertificate(SIGN_ALIAS).publicKey.encoded
     }
@@ -100,7 +99,7 @@ internal class KeystoreIdentity(private val context: Context, private val dir: F
         val alias = AGREE_PREFIX + java.lang.Long.toHexString(SecureRandom().nextLong() and Long.MAX_VALUE)
         val rsa = Build.VERSION.SDK_INT < 31
         val c = challenge.toByteArray(Charsets.UTF_8)
-        fun make(strongBox: Boolean) {
+        fun make(strongBox: Boolean, attest: Boolean) {
             val b = if (!rsa) {
                 KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_AGREE_KEY)
                     .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
@@ -110,23 +109,19 @@ internal class KeystoreIdentity(private val context: Context, private val dir: F
                     .setDigests(KeyProperties.DIGEST_SHA1, KeyProperties.DIGEST_SHA256)
                     .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_RSA_OAEP)
             }
-            b.setAttestationChallenge(c)
+            if (attest) b.setAttestationChallenge(c)
             if (strongBox && Build.VERSION.SDK_INT >= 28) b.setIsStrongBoxBacked(true)
             KeyPairGenerator.getInstance(if (rsa) KeyProperties.KEY_ALGORITHM_RSA else KeyProperties.KEY_ALGORITHM_EC, STORE)
                 .apply { initialize(b.build()) }.generateKeyPair()
         }
-        var strongBox = strongBoxPresent
-        try {
-            make(strongBox)
-        } catch (e: Exception) {
-            if (!strongBox || !isStrongBoxRefusal(e)) throw e
-            strongBox = false
-            make(false)
+        // StrongBox with the challenge, the TEE with it, the TEE without it (no chain is sent then: the server decides)
+        val made = KeyMaking.first(KeyMaking.order(strongBoxPresent, attest = true), { t -> make(t.strongBox, t.attest) }) {
+            store().deleteEntry(alias)
         }
         val ks = store()
-        val chain = ks.getCertificateChain(alias)?.map { it.encoded } ?: emptyList()
+        val chain = if (made.attest) KeyMaking.chainToSend(ks.getCertificateChain(alias)?.map { it.encoded }) else emptyList()
         val spki = ks.getCertificate(alias).publicKey.encoded
-        AgreementKey(alias, spki, rsa, chain, hardware = inSecureHardware(ks, alias, rsa), strongBox = strongBox)
+        AgreementKey(alias, spki, rsa, chain, hardware = inSecureHardware(ks, alias, rsa), strongBox = made.strongBox)
     }
 
     /** SDK 4.0.5: an agreement key [prepare] made and not yet judged, with its chain as the
@@ -137,7 +132,8 @@ internal class KeystoreIdentity(private val context: Context, private val dir: F
             val ks = store()
             val cert = ks.getCertificate(alias) ?: return null
             val rsa = cert.publicKey.algorithm == KeyProperties.KEY_ALGORITHM_RSA
-            val chain = ks.getCertificateChain(alias)?.map { it.encoded } ?: emptyList()
+            // (a key made without the challenge has only its self-signed certificate: no chain, as at prepare)
+            val chain = KeyMaking.chainToSend(ks.getCertificateChain(alias)?.map { it.encoded })
             AgreementKey(alias, cert.publicKey.encoded, rsa, chain, hardware = inSecureHardware(ks, alias, rsa), strongBox = inStrongBox(ks, alias, rsa))
         } catch (_: Exception) {
             null
@@ -209,9 +205,6 @@ internal class KeystoreIdentity(private val context: Context, private val dir: F
         file.delete()
         Unit
     }
-
-    private fun isStrongBoxRefusal(e: Throwable): Boolean =
-        generateSequence(e) { it.cause }.take(6).any { Build.VERSION.SDK_INT >= 28 && it is StrongBoxUnavailableException }
 
     companion object {
         const val STORE = "AndroidKeyStore"
